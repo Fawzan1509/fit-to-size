@@ -81,6 +81,7 @@ fn run_cli(args: &[&str]) -> Output {
     Command::new(bin_path())
         .args(args)
         .env("PATH", path_with_ffmpeg())
+        .env("FIT_TO_SIZE_NO_TOAST_WAIT", "1")
         .output()
         .expect("failed to execute fit-to-size binary")
 }
@@ -179,6 +180,14 @@ fn e2e_images_jpg_png_transparent_and_special_chars() {
     ]);
     assert!(out_re.status.success());
     assert!(dir.0.join("tiny_1mb.jpg").is_file());
+
+    // 6. Percentage mode: --target-percent 50 produces <stem>_50pct.jpg <= 50% of original size
+    let orig_jpg_len = fs::metadata(&big_jpg).unwrap().len();
+    let out_pct = run_cli(&["--file", big_jpg.to_str().unwrap(), "--target-percent", "50"]);
+    assert!(out_pct.status.success(), "50% compression failed");
+    let pct_out = dir.0.join("large_photo_50pct.jpg");
+    assert!(pct_out.is_file());
+    assert!(fs::metadata(&pct_out).unwrap().len() <= orig_jpg_len / 2);
 }
 
 #[test]
@@ -280,7 +289,7 @@ fn e2e_videos_with_and_without_audio_and_gif() {
     assert!(mp4_no_audio_out.is_file());
     assert!(fs::metadata(&mp4_no_audio_out).unwrap().len() <= 1_048_576);
 
-    // 3. Oversized GIF (> 1 MiB) -> converted to MP4 <= 1 MiB
+    // 3. Oversized GIF (> 1 MiB) -> compressed GIF via palettegen/paletteuse <= 1 MiB
     let gif = dir.0.join("anim.gif");
     run_ffmpeg(&[
         "-y",
@@ -293,10 +302,43 @@ fn e2e_videos_with_and_without_audio_and_gif() {
     assert!(fs::metadata(&gif).unwrap().len() > 1_048_576);
 
     let out = run_cli(&["--file", gif.to_str().unwrap(), "--target-mb", "1"]);
-    assert!(out.status.success(), "GIF failed");
-    let gif_out = dir.0.join("anim_1mb.mp4");
+    assert!(out.status.success(), "GIF compression failed");
+    let gif_out = dir.0.join("anim_1mb.gif");
     assert!(gif_out.is_file());
     assert!(fs::metadata(&gif_out).unwrap().len() <= 1_048_576);
+
+    // 3b. Short MP4 -> --to-gif produces .gif <= 1 MiB
+    let out_to_gif = run_cli(&[
+        "--file",
+        mp4_no_audio.to_str().unwrap(),
+        "--target-mb",
+        "1",
+        "--to-gif",
+    ]);
+    assert!(out_to_gif.status.success(), "--to-gif failed");
+    let to_gif_out = dir.0.join("silent_1mb.gif");
+    assert!(to_gif_out.is_file());
+    assert!(fs::metadata(&to_gif_out).unwrap().len() <= 1_048_576);
+
+    // 3c. Oversized WAV (> 1 MiB) -> compressed M4A <= 1 MiB
+    let wav = dir.0.join("tone.wav");
+    run_ffmpeg(&[
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=12",
+        "-ac",
+        "2",
+        wav.to_str().unwrap(),
+    ]);
+    assert!(fs::metadata(&wav).unwrap().len() > 1_048_576);
+
+    let out_wav = run_cli(&["--file", wav.to_str().unwrap(), "--target-mb", "1"]);
+    assert!(out_wav.status.success(), "Audio compression failed");
+    let wav_out = dir.0.join("tone_1mb.m4a");
+    assert!(wav_out.is_file());
+    assert!(fs::metadata(&wav_out).unwrap().len() <= 1_048_576);
 
     // 4. Stream-copy fast path: H.264 MOV with low-bitrate video + uncompressed PCM audio (> 1 MiB)
     let mov_pcm = dir.0.join("streamcopy_candidate.mov");

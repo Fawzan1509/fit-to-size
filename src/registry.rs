@@ -6,13 +6,14 @@ use crate::{compressor, notify};
 
 const ROOT: &str = r"Software\Classes\*\shell\FitToSize";
 pub const DEFAULT_PRESETS: &[u64] = &[2, 10, 25];
-const MAX_PRESETS: usize = 50;
+const MAX_PRESETS: usize = 39;
 
 #[derive(Debug, PartialEq, Eq)]
 struct SubMenuItem {
     key_name: String,
     label: String,
     command: String,
+    command_flags: Option<u32>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -73,23 +74,38 @@ pub fn normalize_presets(presets: &[u64]) -> Result<Vec<u64>> {
 
 fn build_install_spec(exe: &str, presets: &[u64]) -> Result<InstallSpec> {
     let normalized = normalize_presets(presets)?;
-    let mut items = Vec::with_capacity(normalized.len() + 2);
+    let mut items = Vec::with_capacity(normalized.len() + 4);
     for (idx, &mb) in normalized.iter().enumerate() {
         items.push(SubMenuItem {
             key_name: format!("{:03}_{mb}mb", idx + 1),
             label: format!("Under {mb} MB"),
             command: format!("\"{exe}\" --file \"%1\" --target-mb {mb}"),
+            command_flags: None,
         });
     }
     items.push(SubMenuItem {
+        key_name: "04_50pct".to_string(),
+        label: "Shrink to 50%".to_string(),
+        command: format!("\"{exe}\" --file \"%1\" --target-percent 50"),
+        command_flags: Some(0x20),
+    });
+    items.push(SubMenuItem {
+        key_name: "05_25pct".to_string(),
+        label: "Shrink to 25%".to_string(),
+        command: format!("\"{exe}\" --file \"%1\" --target-percent 25"),
+        command_flags: None,
+    });
+    items.push(SubMenuItem {
         key_name: "998_custom".to_string(),
         label: "Custom size...".to_string(),
-        command: format!("\"{exe}\" --file \"%1\""),
+        command: format!("\"{exe}\" --file \"%1\" --custom"),
+        command_flags: None,
     });
     items.push(SubMenuItem {
         key_name: "999_custom_replace".to_string(),
         label: "Custom size (replace original)...".to_string(),
-        command: format!("\"{exe}\" --file \"%1\" --replace"),
+        command: format!("\"{exe}\" --file \"%1\" --custom --replace"),
+        command_flags: None,
     });
 
     Ok(InstallSpec {
@@ -124,6 +140,9 @@ fn install_at(
     for item in &spec.items {
         let (sub, _) = hkcu.create_subkey(format!(r"{root_path}\shell\{}", item.key_name))?;
         sub.set_value("MUIVerb", &item.label)?;
+        if let Some(flags) = item.command_flags {
+            sub.set_value("CommandFlags", &flags)?;
+        }
         let (cmd, _) = sub.create_subkey("command")?;
         cmd.set_value("", &item.command)?;
     }
@@ -192,7 +211,15 @@ mod tests {
         assert_eq!(def.aumid_icon_uri, exe);
         assert_eq!(
             def.items.iter().map(|i| i.key_name.as_str()).collect::<Vec<_>>(),
-            vec!["001_2mb", "002_10mb", "003_25mb", "998_custom", "999_custom_replace"]
+            vec![
+                "001_2mb",
+                "002_10mb",
+                "003_25mb",
+                "04_50pct",
+                "05_25pct",
+                "998_custom",
+                "999_custom_replace",
+            ]
         );
 
         let custom = build_install_spec(exe, &[5, 50]).unwrap();
@@ -204,22 +231,41 @@ mod tests {
                     label: "Under 5 MB".to_string(),
                     command: "\"C:\\Tools\\fit-to-size.exe\" --file \"%1\" --target-mb 5"
                         .to_string(),
+                    command_flags: None,
                 },
                 SubMenuItem {
                     key_name: "002_50mb".to_string(),
                     label: "Under 50 MB".to_string(),
                     command: "\"C:\\Tools\\fit-to-size.exe\" --file \"%1\" --target-mb 50"
                         .to_string(),
+                    command_flags: None,
+                },
+                SubMenuItem {
+                    key_name: "04_50pct".to_string(),
+                    label: "Shrink to 50%".to_string(),
+                    command: "\"C:\\Tools\\fit-to-size.exe\" --file \"%1\" --target-percent 50"
+                        .to_string(),
+                    command_flags: Some(0x20),
+                },
+                SubMenuItem {
+                    key_name: "05_25pct".to_string(),
+                    label: "Shrink to 25%".to_string(),
+                    command: "\"C:\\Tools\\fit-to-size.exe\" --file \"%1\" --target-percent 25"
+                        .to_string(),
+                    command_flags: None,
                 },
                 SubMenuItem {
                     key_name: "998_custom".to_string(),
                     label: "Custom size...".to_string(),
-                    command: "\"C:\\Tools\\fit-to-size.exe\" --file \"%1\"".to_string(),
+                    command: "\"C:\\Tools\\fit-to-size.exe\" --file \"%1\" --custom".to_string(),
+                    command_flags: None,
                 },
                 SubMenuItem {
                     key_name: "999_custom_replace".to_string(),
                     label: "Custom size (replace original)...".to_string(),
-                    command: "\"C:\\Tools\\fit-to-size.exe\" --file \"%1\" --replace".to_string(),
+                    command: "\"C:\\Tools\\fit-to-size.exe\" --file \"%1\" --custom --replace"
+                        .to_string(),
+                    command_flags: None,
                 },
             ]
         );
@@ -252,8 +298,21 @@ mod tests {
         let subkeys: Vec<String> = shell.enum_keys().map(|k| k.unwrap()).collect();
         assert_eq!(
             subkeys,
-            vec!["001_5mb", "002_50mb", "998_custom", "999_custom_replace"]
+            vec![
+                "001_5mb",
+                "002_50mb",
+                "04_50pct",
+                "05_25pct",
+                "998_custom",
+                "999_custom_replace",
+            ]
         );
+        let flags_50: u32 = shell
+            .open_subkey("04_50pct")
+            .unwrap()
+            .get_value("CommandFlags")
+            .unwrap();
+        assert_eq!(flags_50, 0x20);
 
         uninstall_at(&hkcu, &root_path, &aumid_path).unwrap();
         assert!(hkcu.open_subkey(&root_path).is_err());

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod clipboard;
 mod compressor;
 mod log;
 mod notify;
@@ -8,7 +9,7 @@ mod registry;
 
 use anyhow::{Context, Result};
 use clap::{ArgGroup, Parser, ValueEnum};
-use compressor::{extra, Outcome, TargetMode};
+use compressor::{extra, CompressOptions, Outcome, TargetMode, TargetSpec};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -26,9 +27,20 @@ impl From<ModeArg> for TargetMode {
     }
 }
 
+fn parse_target_mb(s: &str) -> std::result::Result<f64, String> {
+    let val: f64 = s
+        .parse()
+        .map_err(|_| format!("invalid MB value '{s}'"))?;
+    if !val.is_finite() || val <= 0.0 || val > 4096.0 {
+        return Err("target MB must be greater than 0 and at most 4096".to_string());
+    }
+    Ok(val)
+}
+
 #[derive(Parser)]
 #[command(name = "fit-to-size", version, about = "Right-click 'Compress to...' for Windows")]
-#[command(group(ArgGroup::new("action").required(true).args(["install", "uninstall", "file"])))]
+#[command(group(ArgGroup::new("action").required(true).args(["install", "uninstall", "file", "copy_only"])))]
+#[command(group(ArgGroup::new("target").args(["target_mb", "target_percent", "custom"])))]
 struct Cli {
     /// Add the Explorer context menu (current user, no admin needed)
     #[arg(long)]
@@ -53,16 +65,36 @@ struct Cli {
     purge_logs: bool,
 
     /// File to compress
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", requires = "target")]
     file: Option<PathBuf>,
 
-    /// Size limit in MB (prompts if omitted)
-    #[arg(long, value_name = "MB", value_parser = clap::value_parser!(u64).range(1..=4096))]
-    target_mb: Option<u64>,
+    /// Size limit in MB (e.g. 2, 1.5, 10)
+    #[arg(long, value_name = "MB", value_parser = parse_target_mb)]
+    target_mb: Option<f64>,
+
+    /// Target percentage of original file size (5 - 95)
+    #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u8).range(5..=95))]
+    target_percent: Option<u8>,
+
+    /// Prompt for a custom target size in MB
+    #[arg(long)]
+    custom: bool,
+
+    /// Copy the given file path onto the Windows clipboard as a file drop list (CF_HDROP)
+    #[arg(long, value_name = "PATH")]
+    copy_only: Option<PathBuf>,
 
     /// Move the original file to the Recycle Bin after successful compression
     #[arg(long)]
     replace: bool,
+
+    /// Preserve original metadata instead of stripping EXIF/GPS/container tags
+    #[arg(long)]
+    keep_metadata: bool,
+
+    /// Convert a video clip to an animated GIF instead of MP4
+    #[arg(long)]
+    to_gif: bool,
 
     /// Compression mode: smart (skip if under limit, stream-copy when eligible) or reencode
     #[arg(long, value_enum, default_value_t = ModeArg::Smart)]
@@ -190,26 +222,44 @@ fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
+    if let Some(path) = cli.copy_only {
+        clipboard::copy_file(&path)?;
+        log::info(&format!("Copied file to clipboard: {}", path.display()));
+        return Ok(());
+    }
+
     let file = cli.file.context("--file is required")?;
-    let mb = match cli.target_mb {
-        Some(mb) => mb,
-        None => match extra::prompt_target_mb()? {
-            Some(mb) => mb,
+    let spec = if let Some(mb) = cli.target_mb {
+        TargetSpec::Mb(mb)
+    } else if let Some(pct) = cli.target_percent {
+        TargetSpec::Percent(pct)
+    } else if cli.custom {
+        match extra::prompt_target_mb()? {
+            Some(mb) => TargetSpec::Mb(mb),
             None => return Ok(()),
-        },
+        }
+    } else {
+        anyhow::bail!("--target-mb, --target-percent, or --custom is required");
     };
 
+    let target_label = spec.describe();
     log::info(&format!(
-        "Queued compression for {} (target={mb} MB, replace={})",
+        "Queued compression for {} (target={target_label}, replace={})",
         file.display(),
         cli.replace
     ));
-    let _queue = queue::QueueGuard::acquire()?;
+    let queue = queue::QueueGuard::acquire()?;
+
+    let opts = CompressOptions {
+        mode: cli.mode.into(),
+        keep_metadata: cli.keep_metadata,
+        to_gif: cli.to_gif,
+    };
 
     let outcome = compressor::compress(
         &file,
-        mb,
-        cli.mode.into(),
+        spec,
+        opts,
         || {
             notify::show(TITLE, "Compressing...");
         },
@@ -220,19 +270,26 @@ fn run(cli: Cli) -> Result<()> {
 
     match outcome {
         Outcome::AlreadySmall => {
-            log::info(&format!("Already under {mb} MB: {}", file.display()));
-            notify::show(TITLE, &format!("File is already under {mb} MB"));
+            drop(queue);
+            let msg = match spec {
+                TargetSpec::Mb(_) => format!("File is already under {target_label}"),
+                TargetSpec::Percent(_) => format!("File is already within {target_label}"),
+            };
+            log::info(&format!("{msg}: {}", file.display()));
+            notify::show(TITLE, &msg);
         }
         Outcome::Done { output, size } => {
             if cli.replace {
                 extra::move_to_recycle_bin(&file)?;
                 log::info(&format!("Moved original to Recycle Bin: {}", file.display()));
             }
+            drop(queue);
             let name = output.file_name().unwrap_or_default().to_string_lossy();
             log::info(&format!("Done ({size} bytes): {}", output.display()));
-            notify::show(
+            notify::show_done(
                 TITLE,
                 &format!("Done: {:.1} MB\n{name}", size as f64 / (1024.0 * 1024.0)),
+                &output,
             );
         }
     }
@@ -266,10 +323,41 @@ mod tests {
 
         let cli_smart = Cli::try_parse_from(["fit-to-size", "--file", "a.mp4", "--target-mb", "2"]).unwrap();
         assert_eq!(cli_smart.mode, ModeArg::Smart);
+        assert_eq!(cli_smart.target_mb, Some(2.0));
+
+        let cli_frac = Cli::try_parse_from(["fit-to-size", "--file", "a.mp4", "--target-mb", "1.5"]).unwrap();
+        assert_eq!(cli_frac.target_mb, Some(1.5));
+
+        let cli_pct = Cli::try_parse_from(["fit-to-size", "--file", "a.mp4", "--target-percent", "50"]).unwrap();
+        assert_eq!(cli_pct.target_percent, Some(50));
+        assert!(Cli::try_parse_from(["fit-to-size", "--file", "a.mp4", "--target-percent", "5"]).is_ok());
+        assert!(Cli::try_parse_from(["fit-to-size", "--file", "a.mp4", "--target-percent", "95"]).is_ok());
+        assert!(Cli::try_parse_from(["fit-to-size", "--file", "a.mp4", "--target-percent", "4"]).is_err());
+        assert!(Cli::try_parse_from(["fit-to-size", "--file", "a.mp4", "--target-percent", "96"]).is_err());
+        assert!(Cli::try_parse_from(["fit-to-size", "--file", "a.mp4", "--target-mb", "0"]).is_err());
+        assert!(Cli::try_parse_from([
+            "fit-to-size", "--file", "a.mp4", "--target-mb", "2", "--target-percent", "50",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from(["fit-to-size", "--file", "a.mp4"]).is_err());
+        assert!(Cli::try_parse_from(["fit-to-size", "--file", "a.mp4", "--custom"]).is_ok());
+
         let cli_reencode = Cli::try_parse_from([
             "fit-to-size", "--file", "a.mp4", "--target-mb", "2", "--mode", "reencode",
         ])
         .unwrap();
         assert_eq!(cli_reencode.mode, ModeArg::Reencode);
+        assert!(!cli_reencode.keep_metadata);
+        assert!(!cli_reencode.to_gif);
+
+        let cli_flags = Cli::try_parse_from([
+            "fit-to-size", "--file", "a.mp4", "--target-mb", "2", "--keep-metadata", "--to-gif",
+        ])
+        .unwrap();
+        assert!(cli_flags.keep_metadata);
+        assert!(cli_flags.to_gif);
+
+        let cli_copy = Cli::try_parse_from(["fit-to-size", "--copy-only", "out.mp4"]).unwrap();
+        assert_eq!(cli_copy.copy_only, Some(PathBuf::from("out.mp4")));
     }
 }

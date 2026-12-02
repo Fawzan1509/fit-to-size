@@ -10,12 +10,13 @@ use std::{
 };
 
 use super::{
-    format_bytes, format_duration, hidden_command, run_checked, tool_path, Budget, OutputGuard,
+    apply_faststart_args, apply_metadata_args, format_bytes, format_duration, hidden_command,
+    run_checked, tool_path, Budget, OutputGuard,
 };
 
 const MIN_VIDEO_KBPS: f64 = 20.0;
 const MAX_VIDEO_KBPS: f64 = 25_000.0;
-const MAX_ATTEMPTS: u32 = 3;
+pub(crate) const MAX_ATTEMPTS: u32 = 3;
 const HW_ENCODERS: &[&str] = &["h264_nvenc", "h264_qsv", "h264_amf"];
 
 #[derive(Debug, PartialEq)]
@@ -96,14 +97,14 @@ pub fn plan_for(
     } else {
         None
     };
-    Ok(Plan { video_kbps: video_kbps as u64, audio_kbps, max_height })
+    Ok(Plan {
+        video_kbps: video_kbps as u64,
+        audio_kbps,
+        max_height,
+    })
 }
 
-pub fn can_stream_copy(
-    ext: &str,
-    info: &MediaInfo,
-    target_bytes: u64,
-) -> Option<u64> {
+pub fn can_stream_copy(ext: &str, info: &MediaInfo, target_bytes: u64) -> Option<u64> {
     if !matches!(ext, "mp4" | "mov") {
         return None;
     }
@@ -131,7 +132,7 @@ pub fn can_stream_copy(
 
 // ---------- ffprobe ----------
 
-pub fn probe_duration(input: &Path) -> Result<f64> {
+pub(crate) fn probe_duration(input: &Path) -> Result<f64> {
     for entry in ["format=duration", "stream=duration"] {
         let mut cmd = hidden_command(tool_path("ffprobe"));
         cmd.args([
@@ -155,6 +156,38 @@ pub fn probe_duration(input: &Path) -> Result<f64> {
         }
     }
     bail!("ffprobe returned no usable duration")
+}
+
+pub(crate) fn probe_dimensions(input: &Path) -> Result<(u32, u32)> {
+    let mut cmd = hidden_command(tool_path("ffprobe"));
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height",
+        "-of",
+        "csv=p=0",
+        "-i",
+    ])
+    .arg(input);
+    let out = run_checked(cmd)?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().next().unwrap_or("").trim();
+    let mut parts = line.split(',');
+    let w = parts
+        .next()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&v| v > 0);
+    let h = parts
+        .next()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&v| v > 0);
+    match (w, h) {
+        (Some(w), Some(h)) => Ok((w, h)),
+        _ => bail!("ffprobe returned no usable video dimensions ({line:?})"),
+    }
 }
 
 fn probe_has_audio(input: &Path) -> Result<bool> {
@@ -255,23 +288,39 @@ pub fn probe_media(input: &Path) -> Result<MediaInfo> {
     })
 }
 
-fn available_hw_encoders() -> &'static [String] {
-    static ENCODERS: OnceLock<Vec<String>> = OnceLock::new();
-    ENCODERS.get_or_init(|| {
-        let mut cmd = hidden_command(tool_path("ffmpeg"));
-        cmd.args(["-hide_banner", "-encoders"]);
-        let Ok(out) = cmd.output() else {
-            return Vec::new();
-        };
-        if !out.status.success() {
-            return Vec::new();
+// ---------- GPU hardware encoder probing (1-frame test encode) ----------
+
+fn test_hw_encoder(encoder: &str) -> bool {
+    let mut cmd = hidden_command(tool_path("ffmpeg"));
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=256x256:d=0.1",
+        "-frames:v",
+        "1",
+        "-c:v",
+        encoder,
+        "-f",
+        "null",
+        "-",
+    ]);
+    matches!(cmd.output(), Ok(out) if out.status.success())
+}
+
+fn probe_working_hw_encoder() -> Option<&'static str> {
+    static WORKING: OnceLock<Option<&'static str>> = OnceLock::new();
+    *WORKING.get_or_init(|| {
+        let found = HW_ENCODERS.iter().copied().find(|&enc| test_hw_encoder(enc));
+        match found {
+            Some(enc) => crate::log::info(&format!("Detected working hardware encoder: {enc}")),
+            None => crate::log::info("No working GPU H.264 encoder detected; using libx264"),
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        HW_ENCODERS
-            .iter()
-            .filter(|&&name| text.contains(name))
-            .map(|&s| s.to_string())
-            .collect()
+        found
     })
 }
 
@@ -308,25 +357,25 @@ impl Drop for PassLog {
     }
 }
 
-fn ffmpeg_base(input: &Path) -> Command {
+pub(crate) fn ffmpeg_base(input: &Path) -> Command {
     let mut c = hidden_command(tool_path("ffmpeg"));
     c.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
         .arg(input);
     c
 }
 
-struct ProgressState {
+pub(crate) struct ProgressState {
     last_emit: Instant,
     min_interval: Duration,
     last_pct: u8,
 }
 
 impl ProgressState {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::with_interval(Duration::from_secs(10))
     }
 
-    fn with_interval(min_interval: Duration) -> Self {
+    pub(crate) fn with_interval(min_interval: Duration) -> Self {
         Self {
             last_emit: Instant::now(),
             min_interval,
@@ -334,7 +383,7 @@ impl ProgressState {
         }
     }
 
-    fn reset_for_attempt(&mut self) {
+    pub(crate) fn reset_for_attempt(&mut self) {
         self.last_pct = 0;
     }
 
@@ -349,7 +398,7 @@ impl ProgressState {
         }
     }
 
-    fn maybe_emit_progress(
+    pub(crate) fn maybe_emit_progress(
         &mut self,
         attempt: u32,
         max_attempts: u32,
@@ -373,7 +422,7 @@ impl ProgressState {
         }
     }
 
-    fn maybe_emit_status(&mut self, msg: &str, on_progress: &mut dyn FnMut(&str)) {
+    pub(crate) fn maybe_emit_status(&mut self, msg: &str, on_progress: &mut dyn FnMut(&str)) {
         if self.last_emit.elapsed() >= self.min_interval {
             self.last_emit = Instant::now();
             on_progress(msg);
@@ -381,7 +430,7 @@ impl ProgressState {
     }
 }
 
-fn run_with_progress(
+pub(crate) fn run_with_progress(
     mut cmd: Command,
     duration_secs: f64,
     attempt: u32,
@@ -390,7 +439,7 @@ fn run_with_progress(
     state: &mut ProgressState,
     on_progress: &mut dyn FnMut(&str),
 ) -> Result<()> {
-    cmd.args(["-progress", "pipe:1"])
+    cmd.args(["-progress", "pipe:1", "-nostats"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -441,15 +490,8 @@ fn run_with_progress(
     Ok(())
 }
 
-fn vf_filter(max_height: Option<u32>, is_gif: bool) -> Option<String> {
-    match (max_height, is_gif) {
-        (Some(h), true) => Some(format!(
-            "scale=-2:'min({h},ih)':flags=lanczos,pad=ceil(iw/2)*2:ceil(ih/2)*2"
-        )),
-        (Some(h), false) => Some(format!("scale=-2:'min({h},ih)'")),
-        (None, true) => Some("scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=lanczos".to_string()),
-        (None, false) => None,
-    }
+fn vf_filter(max_height: Option<u32>) -> Option<String> {
+    max_height.map(|h| format!("scale=-2:'min({h},ih)'"))
 }
 
 fn apply_audio_args(cmd: &mut Command, audio_kbps: u64) {
@@ -461,26 +503,28 @@ fn apply_audio_args(cmd: &mut Command, audio_kbps: u64) {
     }
 }
 
-fn video_cmd_x264(input: &Path, p: &Plan, log: &PassLog, pass: u8, is_gif: bool) -> Command {
-    let mut c = ffmpeg_base(input);
-    c.args([
-        "-map", "0:v:0", "-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p", "-b:v",
-    ])
-    .arg(format!("{}k", p.video_kbps));
-    if let Some(vf) = vf_filter(p.max_height, is_gif) {
-        c.arg("-vf").arg(vf);
-    }
-    c.args(["-pass", &pass.to_string(), "-passlogfile"]).arg(&log.prefix);
-    c
-}
-
 struct EncodeJob<'a> {
     input: &'a Path,
     output: &'a Path,
     plan: &'a Plan,
     duration: f64,
-    is_gif: bool,
     attempt: u32,
+    keep_metadata: bool,
+}
+
+fn build_x264_pass_cmd(job: &EncodeJob<'_>, log: &PassLog, pass: u8) -> Command {
+    let mut c = ffmpeg_base(job.input);
+    c.args([
+        "-map", "0:v:0", "-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p", "-b:v",
+    ])
+    .arg(format!("{}k", job.plan.video_kbps));
+    if let Some(vf) = vf_filter(job.plan.max_height) {
+        c.arg("-vf").arg(vf);
+    }
+    c.args(["-pass", &pass.to_string(), "-passlogfile"])
+        .arg(&log.prefix);
+    apply_metadata_args(&mut c, job.keep_metadata);
+    c
 }
 
 fn encode_two_pass_x264(
@@ -490,15 +534,40 @@ fn encode_two_pass_x264(
 ) -> Result<()> {
     let log = PassLog::new();
 
-    let mut pass1 = video_cmd_x264(job.input, job.plan, &log, 1, job.is_gif);
+    let mut pass1 = build_x264_pass_cmd(job, &log, 1);
     pass1.args(["-an", "-f", "null", "NUL"]);
     run_with_progress(pass1, job.duration, job.attempt, 0, 2, progress, on_progress)?;
 
-    let mut pass2 = video_cmd_x264(job.input, job.plan, &log, 2, job.is_gif);
+    let mut pass2 = build_x264_pass_cmd(job, &log, 2);
     apply_audio_args(&mut pass2, job.plan.audio_kbps);
-    pass2.args(["-movflags", "+faststart"]).arg(job.output);
+    apply_faststart_args(&mut pass2);
+    pass2.arg(job.output);
     run_with_progress(pass2, job.duration, job.attempt, 1, 2, progress, on_progress)?;
     Ok(())
+}
+
+fn build_hw_video_cmd(encoder: &str, job: &EncodeJob<'_>) -> Command {
+    let maxrate = ((job.plan.video_kbps as f64) * 1.2).round().max(1.0) as u64;
+    let bufsize = job.plan.video_kbps.saturating_mul(2);
+
+    let mut c = ffmpeg_base(job.input);
+    c.args(["-map", "0:v:0", "-c:v", encoder, "-pix_fmt", "yuv420p", "-b:v"])
+        .arg(format!("{}k", job.plan.video_kbps))
+        .arg("-maxrate")
+        .arg(format!("{maxrate}k"))
+        .arg("-bufsize")
+        .arg(format!("{bufsize}k"));
+    if encoder == "h264_nvenc" {
+        c.args(["-multipass", "fullres"]);
+    }
+    if let Some(vf) = vf_filter(job.plan.max_height) {
+        c.arg("-vf").arg(vf);
+    }
+    apply_audio_args(&mut c, job.plan.audio_kbps);
+    apply_metadata_args(&mut c, job.keep_metadata);
+    apply_faststart_args(&mut c);
+    c.arg(job.output);
+    c
 }
 
 fn encode_hw_single_pass(
@@ -507,20 +576,23 @@ fn encode_hw_single_pass(
     progress: &mut ProgressState,
     on_progress: &mut dyn FnMut(&str),
 ) -> Result<()> {
-    let mut c = ffmpeg_base(job.input);
-    c.args(["-map", "0:v:0", "-c:v", encoder, "-pix_fmt", "yuv420p", "-b:v"])
-        .arg(format!("{}k", job.plan.video_kbps))
-        .arg("-maxrate")
-        .arg(format!("{}k", job.plan.video_kbps))
-        .arg("-bufsize")
-        .arg(format!("{}k", job.plan.video_kbps.saturating_mul(2)));
-    if let Some(vf) = vf_filter(job.plan.max_height, false) {
-        c.arg("-vf").arg(vf);
-    }
-    apply_audio_args(&mut c, job.plan.audio_kbps);
-    c.args(["-movflags", "+faststart"]).arg(job.output);
-
+    let c = build_hw_video_cmd(encoder, job);
     run_with_progress(c, job.duration, job.attempt, 0, 1, progress, on_progress)
+}
+
+fn build_stream_copy_cmd(
+    input: &Path,
+    output: &Path,
+    audio_kbps: u64,
+    keep_metadata: bool,
+) -> Command {
+    let mut c = ffmpeg_base(input);
+    c.args(["-map", "0:v:0", "-c:v", "copy"]);
+    apply_audio_args(&mut c, audio_kbps);
+    apply_metadata_args(&mut c, keep_metadata);
+    apply_faststart_args(&mut c);
+    c.arg(output);
+    c
 }
 
 fn try_stream_copy(
@@ -528,12 +600,10 @@ fn try_stream_copy(
     output: &Path,
     audio_kbps: u64,
     budget: Budget,
+    keep_metadata: bool,
 ) -> Result<Option<u64>> {
     let guard = OutputGuard::new(output);
-    let mut c = ffmpeg_base(input);
-    c.args(["-map", "0:v:0", "-c:v", "copy"]);
-    apply_audio_args(&mut c, audio_kbps);
-    c.args(["-movflags", "+faststart"]).arg(output);
+    let c = build_stream_copy_cmd(input, output, audio_kbps, keep_metadata);
     if run_checked(c).is_err() {
         return Ok(None);
     }
@@ -547,7 +617,7 @@ fn try_stream_copy(
 }
 
 /// Encodes, checks the real file size, and retries with a corrected budget if it overshoots.
-fn fit(
+pub(crate) fn fit(
     label: &str,
     budget: Budget,
     output: &Path,
@@ -617,18 +687,17 @@ pub fn compress_video(
     input: &Path,
     output: &Path,
     budget: Budget,
-    is_gif: bool,
     allow_stream_copy: bool,
+    keep_metadata: bool,
     on_progress: &mut impl FnMut(&str),
 ) -> Result<u64> {
-    let label = if is_gif { "GIF" } else { "video" };
     let info = probe_media(input)?;
     let ext = input
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
 
-    if !is_gif && allow_stream_copy {
+    if allow_stream_copy {
         if let Some(audio_kbps) = can_stream_copy(&ext, &info, budget.target) {
             crate::log::info(&format!(
                 "Trying stream-copy fast path ({}, {:?} kbps video, {} kbps audio)",
@@ -636,7 +705,8 @@ pub fn compress_video(
                 info.video_kbps,
                 audio_kbps
             ));
-            if let Ok(Some(size)) = try_stream_copy(input, output, audio_kbps, budget) {
+            if let Ok(Some(size)) = try_stream_copy(input, output, audio_kbps, budget, keep_metadata)
+            {
                 crate::log::info(&format!(
                     "Stream-copy fast path succeeded ({})",
                     format_bytes(size)
@@ -648,109 +718,59 @@ pub fn compress_video(
 
     let mut progress = ProgressState::new();
 
-    if !is_gif {
-        let mut hw_failed = false;
-        for hw in available_hw_encoders() {
-            let res = fit(
-                label,
-                budget,
-                output,
-                &mut progress,
-                on_progress,
-                |target, attempt, state, cb| {
-                    let p = plan_for(label, target, info.duration, info.has_audio, info.video_kbps)?;
-                    let job = EncodeJob {
-                        input,
-                        output,
-                        plan: &p,
-                        duration: info.duration,
-                        is_gif: false,
-                        attempt,
-                    };
-                    encode_hw_single_pass(hw, &job, state, cb)
-                },
-            );
-            match res {
-                Ok(size) => return Ok(size),
-                Err(e) => {
-                    hw_failed = true;
-                    crate::log::info(&format!(
-                        "Hardware encoder {hw} did not complete ({e:#}); falling back"
-                    ));
-                    let _ = fs::remove_file(output);
-                    progress.reset_for_attempt();
-                }
+    if let Some(hw) = probe_working_hw_encoder() {
+        let res = fit(
+            "video",
+            budget,
+            output,
+            &mut progress,
+            on_progress,
+            |target, attempt, state, cb| {
+                let p = plan_for("video", target, info.duration, info.has_audio, info.video_kbps)?;
+                let job = EncodeJob {
+                    input,
+                    output,
+                    plan: &p,
+                    duration: info.duration,
+                    attempt,
+                    keep_metadata,
+                };
+                encode_hw_single_pass(hw, &job, state, cb)
+            },
+        );
+        match res {
+            Ok(size) => return Ok(size),
+            Err(e) => {
+                crate::log::info(&format!(
+                    "Hardware encoder {hw} did not complete ({e:#}); falling back to libx264"
+                ));
+                let _ = fs::remove_file(output);
+                progress.reset_for_attempt();
+                progress.maybe_emit_status(
+                    "Hardware encoder fallback: retrying with software encoder (libx264)...",
+                    on_progress,
+                );
             }
-        }
-        if hw_failed {
-            progress.maybe_emit_status(
-                "Hardware encoder fallback: retrying with software encoder (libx264)...",
-                on_progress,
-            );
         }
     }
 
     fit(
-        label,
+        "video",
         budget,
         output,
         &mut progress,
         on_progress,
         |target, attempt, state, cb| {
-            let p = plan_for(label, target, info.duration, info.has_audio, info.video_kbps)?;
+            let p = plan_for("video", target, info.duration, info.has_audio, info.video_kbps)?;
             let job = EncodeJob {
                 input,
                 output,
                 plan: &p,
                 duration: info.duration,
-                is_gif,
                 attempt,
+                keep_metadata,
             };
             encode_two_pass_x264(&job, state, cb)
-        },
-    )
-}
-
-pub fn plan_audio_kbps(target_bytes: u64, duration_secs: f64) -> Result<u64> {
-    if !duration_secs.is_finite() || duration_secs <= 0.0 {
-        bail!("Could not determine audio duration");
-    }
-    let raw_kbps = (target_bytes as f64 * 8.0) / duration_secs / 1000.0;
-    let kbps = raw_kbps.floor().min(256.0) as u64;
-    if kbps < 16 {
-        bail!(
-            "Target size ({}) is too small for a {} audio file: calculated bitrate ({:.1} kbps) is below the 16 kbps AAC minimum",
-            format_bytes(target_bytes),
-            format_duration(duration_secs),
-            raw_kbps.max(0.0),
-        );
-    }
-    Ok(kbps)
-}
-
-/// Audio-only files: single-pass AAC at the highest bitrate that fits.
-pub fn compress_audio(
-    input: &Path,
-    output: &Path,
-    budget: Budget,
-    on_progress: &mut impl FnMut(&str),
-) -> Result<u64> {
-    let duration = probe_duration(input)?;
-    let mut progress = ProgressState::new();
-
-    fit(
-        "audio",
-        budget,
-        output,
-        &mut progress,
-        on_progress,
-        |target, attempt, state, cb| {
-            let kbps = plan_audio_kbps(target, duration)?;
-            let mut c = ffmpeg_base(input);
-            c.args(["-vn", "-c:a", "aac", "-b:a"])
-                .arg(format!("{kbps}k"))
-                .arg(output);
-            run_with_progress(c, duration, attempt, 0, 1, state, cb)
         },
     )
 }
@@ -758,6 +778,12 @@ pub fn compress_audio(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cmd_args(cmd: &Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
 
     #[test]
     fn normal_video_gets_128k_audio_and_no_downscale() {
@@ -790,15 +816,7 @@ mod tests {
     }
 
     #[test]
-    fn audio_bitrate_floor_error_is_descriptive() {
-        let err = plan_audio_kbps(1_000_000, 3600.0).err().unwrap().to_string();
-        assert!(err.contains("16 kbps AAC minimum"), "unexpected error: {err}");
-        assert!(err.contains("1h 00m 00s"), "unexpected error: {err}");
-    }
-
-    #[test]
     fn short_clip_caps_video_bitrate() {
-        // 10 MiB over 2 s = 41,943 kbps raw, should cap at MAX_VIDEO_KBPS and source bitrate
         let p_uncapped_src = plan_with_cap(10_000_000, 2.0, false, None).unwrap();
         assert_eq!(p_uncapped_src.video_kbps, 25_000);
 
@@ -814,10 +832,50 @@ mod tests {
             video_kbps: Some(900),
             video_codec: Some("h264".to_string()),
         };
-        // 9.5 MiB / 60s ≈ 1266 kbps total; 900 + 128 <= 1266 * 0.92 (1164)
         assert_eq!(can_stream_copy("mp4", &info, 9_500_000), Some(128));
-        // Doesn't stream-copy mkv or vp9
         assert_eq!(can_stream_copy("mkv", &info, 9_500_000), None);
+    }
+
+    #[test]
+    fn generated_video_commands_include_privacy_faststart_and_nvenc_multipass() {
+        let plan = Plan {
+            video_kbps: 1000,
+            audio_kbps: 128,
+            max_height: None,
+        };
+        let input = Path::new("in.mp4");
+        let output = Path::new("out.mp4");
+
+        // Strip metadata by default + faststart + NVENC multipass & 1.2x/2x rate control
+        let job_strip = EncodeJob {
+            input,
+            output,
+            plan: &plan,
+            duration: 10.0,
+            attempt: 1,
+            keep_metadata: false,
+        };
+        let nvenc_args = cmd_args(&build_hw_video_cmd("h264_nvenc", &job_strip));
+        assert!(nvenc_args.windows(2).any(|w| w == ["-map_metadata", "-1"]));
+        assert!(nvenc_args.windows(2).any(|w| w == ["-movflags", "+faststart"]));
+        assert!(nvenc_args.windows(2).any(|w| w == ["-multipass", "fullres"]));
+        assert!(nvenc_args.windows(2).any(|w| w == ["-maxrate", "1200k"]));
+        assert!(nvenc_args.windows(2).any(|w| w == ["-bufsize", "2000k"]));
+
+        // Keep metadata when requested
+        let job_keep = EncodeJob {
+            keep_metadata: true,
+            ..job_strip
+        };
+        let qsv_args = cmd_args(&build_hw_video_cmd("h264_qsv", &job_keep));
+        assert!(!qsv_args.windows(2).any(|w| w == ["-map_metadata", "-1"]));
+        assert!(!qsv_args.iter().any(|a| a == "-multipass"));
+        assert!(qsv_args.windows(2).any(|w| w == ["-movflags", "+faststart"]));
+
+        // Stream copy strips metadata & sets faststart
+        let copy_args = cmd_args(&build_stream_copy_cmd(input, output, 96, false));
+        assert!(copy_args.windows(2).any(|w| w == ["-map_metadata", "-1"]));
+        assert!(copy_args.windows(2).any(|w| w == ["-movflags", "+faststart"]));
     }
 
     #[test]
@@ -825,7 +883,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fts_fit_cleanup_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let out = dir.join("partial.mp4");
-        let budget = Budget::from_mb(1);
+        let budget = Budget::from_mb(1.0);
         let mut progress = ProgressState::new();
         let mut msgs = Vec::new();
 
@@ -844,13 +902,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fts_fit_overshoot_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let out = dir.join("overshoot.mp4");
-        let budget = Budget::from_mb(1);
+        let budget = Budget::from_mb(1.0);
         let mut progress = ProgressState::with_interval(Duration::ZERO);
         let mut msgs = Vec::new();
         let mut attempts = 0_u32;
 
         let res = fit(
-            "GIF",
+            "video",
             budget,
             &out,
             &mut progress,
@@ -864,7 +922,7 @@ mod tests {
         );
         assert_eq!(attempts, MAX_ATTEMPTS);
         let err = res.err().unwrap().to_string();
-        assert!(err.contains("Could not compress GIF under 1.00 MB after 3 attempts"), "err: {err}");
+        assert!(err.contains("Could not compress video under 1.00 MB after 3 attempts"), "err: {err}");
         assert!(err.contains("smallest output was 1.14 MB"), "err: {err}");
         assert!(!out.exists(), "oversized output must be removed");
         assert_eq!(msgs.len(), 2, "expected 2 retry messages: {msgs:?}");
@@ -879,7 +937,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fts_fit_retry_ok_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let out = dir.join("ok.mp4");
-        let budget = Budget::from_mb(1);
+        let budget = Budget::from_mb(1.0);
         let mut progress = ProgressState::with_interval(Duration::ZERO);
         let mut msgs = Vec::new();
 
@@ -914,7 +972,7 @@ mod tests {
 
         let mut unthrottled = ProgressState::with_interval(Duration::ZERO);
         unthrottled.maybe_emit_progress(1, 3, 1, 2, 25, &mut |m| msgs.push(m.to_string()));
-        unthrottled.maybe_emit_progress(1, 3, 1, 2, 30, &mut |m| msgs.push(m.to_string())); // < +15%
+        unthrottled.maybe_emit_progress(1, 3, 1, 2, 30, &mut |m| msgs.push(m.to_string()));
         unthrottled.maybe_emit_progress(2, 3, 2, 2, 60, &mut |m| msgs.push(m.to_string()));
         assert_eq!(
             msgs,

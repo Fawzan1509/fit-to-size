@@ -17,6 +17,8 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Shell",

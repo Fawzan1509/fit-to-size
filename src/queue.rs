@@ -7,7 +7,7 @@ use windows_sys::Win32::{
 
 use crate::log;
 
-const DEFAULT_MUTEX_NAME: &str = "Local\\FitToSizeCompressionQueue";
+const DEFAULT_MUTEX_NAME: &str = "Local\\FitToSize_QueueMutex";
 
 /// Serializes compression jobs across concurrent Explorer invocations.
 pub struct QueueGuard(HANDLE);

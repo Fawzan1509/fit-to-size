@@ -8,7 +8,8 @@ A lightweight Windows Explorer right-click utility (`Compress to...`) that shrin
 
 - **Windows Explorer integration (no admin required):** Registers strictly under `HKEY_CURRENT_USER` (`HKCU\Software\Classes\*\shell\FitToSize`) with dynamic `AppliesTo` extension filtering and:
   - Customizable MB presets (defaulting to **Under 2 MB**, **Under 10 MB**, **Under 25 MB**)
-  - **Custom size...** (prompts for any limit from `1` to `4096` MB)
+  - Percentage presets (**Shrink to 50%**, **Shrink to 25%**)
+  - **Custom size...** (prompts for any limit from `> 0` to `4096` MB)
   - **Custom size (replace original)...** (compresses first, then moves the original to the Recycle Bin via `SHFileOperationW` with `FOF_ALLOWUNDO`—never touching originals if already under the limit or on error)
 - **Smart image compression:**
   - Accepts `.jpg`, `.jpeg`, `.png`, `.webp`, `.bmp`, `.tif`, `.tiff`, plus `.heic`, `.heif`, and `.avif` (via `ffmpeg`).
@@ -16,20 +17,22 @@ A lightweight Windows Explorer right-click utility (`Compress to...`) that shrin
   - Converts opaque images to `.jpg` using binary search on JPEG quality (`10..=95`), downscaling with Lanczos3 only if needed.
   - Keeps images with real transparency as `.png` and downscales to fit.
 - **Smart video & GIF compression:**
-  - Accepts `.mp4`, `.mov`, `.mkv`, `.webm`, `.avi`, and `.gif`, outputting H.264/AAC `.mp4` with `+faststart`.
+  - Video (`.mp4`, `.mov`, `.mkv`, `.webm`, `.avi`) → H.264/AAC `.mp4` with `-movflags +faststart` for instant web/Discord streaming (or `.gif` with `--to-gif`).
   - Fast-paths `h264`/`hevc` `.mp4`/`.mov` files with `-c:v copy` when only lowering audio bitrate is enough.
-  - Tries GPU encoders (`h264_nvenc`, `h264_qsv`, `h264_amf`) and automatically falls back to two-pass `libx264`.
-  - Runs `ffmpeg`/`ffprobe` hidden and at below-normal CPU priority so your PC stays responsive.
+  - Probes GPU encoders (`h264_nvenc`, `h264_qsv`, `h264_amf`) via a fast 1-frame test encode (`CREATE_NO_WINDOW`) and automatically falls back to two-pass `libx264`.
+  - GIF (`.gif`) → two-step `palettegen`/`paletteuse`, iteratively lowering FPS (`15 → 12 → 10 → 8`) and scaling width down by 20% until under the limit.
+  - Strips EXIF/GPS/container metadata by default (`-map_metadata -1` in `ffmpeg` and pixel-buffer re-encoding in `image`), with `--keep-metadata` opt-out.
+  - Runs `ffmpeg`/`ffprobe` hidden (`CREATE_NO_WINDOW`) and at below-normal CPU priority so your PC stays responsive.
   - Retries up to 3 times if output overshoots the limit, and cleans up partial files/pass logs on failure.
 - **Audio, PDF, and ZIP fallback:**
-  - Audio (`.mp3`, `.wav`, `.flac`, `.m4a`, `.aac`, `.ogg`, `.opus`) → single-pass AAC `.m4a`.
+  - Audio (`.mp3`, `.wav`, `.flac`, `.m4a`, `.aac`, `.ogg`, `.opus`) → `libmp3lame` `.mp3` or `aac` `.m4a` (`32..=320` kbps with `-progress pipe:1 -nostats`).
   - PDF (`.pdf`) → compressed via Ghostscript (`gswin64c.exe` / `gswin32c.exe` / `gs.exe`) if installed, or `.zip` fallback otherwise.
   - Any other file passed via CLI → Deflate `.zip` archive (if it can fit under the limit).
 - **Multi-select safe & non-destructive:**
-  - Uses a Win32 named mutex (`Local\FitToSizeCompressionQueue`) so multi-selected files queue sequentially instead of launching concurrent `ffmpeg` jobs.
+  - Uses a Win32 named mutex (`Local\FitToSize_QueueMutex`) so multi-selected files queue sequentially instead of launching concurrent `ffmpeg` jobs.
   - Never overwrites existing files (auto-suffixes `<stem>_10mb (1).ext`, `(2)`, etc.).
-- **Windows toast notifications & diagnostics:**
-  - Uses a registered custom AppUserModelID (`FitToSize.App`) so toasts show under **Fit to Size**.
+- **Windows toast notifications, clipboard copy & diagnostics:**
+  - Uses a registered custom AppUserModelID (`FitToSize.App`) and adds **"Copy file"** (`CF_HDROP` for direct `Ctrl + V` into Discord/WhatsApp/Explorer) and **"Open folder"** buttons to completion toasts.
   - Logs runs and errors to `%LOCALAPPDATA%\FitToSize\log.txt`.
 
 ---
@@ -72,16 +75,21 @@ To remove the context menu and AUMID registration (keeping `%LOCALAPPDATA%\FitTo
 fit-to-size.exe [OPTIONS] <--install|--uninstall|--file <PATH>>
 
 Options:
-      --install          Add the Explorer context menu (current user, no admin needed)
-      --presets <MB>     Comma-separated preset limits in MB for --install (default: 2,10,25)
-      --uninstall        Remove the Explorer context menu and toast AppUserModelID
-      --purge-logs       Also remove %LOCALAPPDATA%\FitToSize\log.txt when uninstalling
-      --file <PATH>      File to compress
-      --target-mb <MB>   Size limit in MB, 1..=4096 (prompts if omitted)
-      --replace          Move the original file to the Recycle Bin after successful compression
-      --mode <MODE>      Compression mode: `smart` (default: skip if under limit, stream-copy when eligible) or `reencode`
-  -h, --help             Print help
-  -V, --version          Print version
+      --install                 Add the Explorer context menu (current user, no admin needed)
+      --presets <MB>            Comma-separated preset limits in MB for --install (default: 2,10,25)
+      --uninstall               Remove the Explorer context menu and toast AppUserModelID
+      --purge-logs              Also remove %LOCALAPPDATA%\FitToSize\log.txt when uninstalling
+      --file <PATH>             File to compress
+      --target-mb <MB>          Size limit in MB (e.g. 2, 1.5, 10)
+      --target-percent <PERCENT> Target percentage of original file size (5 - 95)
+      --custom                  Prompt for a custom target size in MB
+      --copy-only <PATH>        Copy a file path onto the Windows clipboard (CF_HDROP)
+      --replace                 Move the original file to the Recycle Bin after successful compression
+      --keep-metadata           Preserve original metadata instead of stripping EXIF/GPS/container tags
+      --to-gif                  Convert a video clip to an animated GIF instead of MP4
+      --mode <MODE>             Compression mode: `smart` (default: skip if under limit, stream-copy when eligible) or `reencode`
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 
 Examples:
@@ -130,15 +138,18 @@ fit-to-size/
 ├─ README.md
 ├─ HOW_IT_WORKS.md
 ├─ src/
-│  ├─ main.rs              # CLI parsing, custom-size prompt, orchestration
+│  ├─ main.rs              # CLI parsing, GUI setup dialog, custom-size prompt, orchestration
+│  ├─ clipboard.rs         # Win32 CF_HDROP file clipboard helper & Explorer select
 │  ├─ registry.rs          # Explorer HKCU context menu & AUMID registration
-│  ├─ notify.rs            # Windows toast notifications
-│  ├─ queue.rs             # Named-mutex single-instance job queue
+│  ├─ notify.rs            # Windows toast notifications with Copy file / Open folder buttons
+│  ├─ queue.rs             # Named-mutex single-instance job queue (Local\FitToSize_QueueMutex)
 │  ├─ log.rs               # Rotating file logger (%LOCALAPPDATA%\FitToSize\log.txt)
 │  └─ compressor/
 │     ├─ mod.rs            # File detection, budget math, output naming, process helpers
 │     ├─ image.rs          # JPEG quality binary search, PNG downscaling, EXIF rotation
-│     ├─ video.rs          # Bitrate planner, stream-copy, HW/x264 encode, audio, progress
+│     ├─ video.rs          # Bitrate planner, stream-copy, 1-frame HW probe, x264 fallback, progress
+│     ├─ audio.rs          # Audio bitrate planner (32..=320 kbps), MP3/AAC encoding
+│     ├─ gif.rs            # Two-step palettegen/paletteuse GIF compressor & video-to-GIF
 │     └─ extra.rs          # HEIC/AVIF decode, Ghostscript PDF, ZIP writer, Recycle Bin, prompt
 └─ tests/
    └─ e2e.rs               # End-to-end CLI tests (images, EXIF, video, GIF, ZIP, error cases)

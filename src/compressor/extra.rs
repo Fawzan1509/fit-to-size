@@ -11,10 +11,10 @@ use std::{
 
 use super::{format_bytes, hidden_command, image, run_checked, tool_path, Budget, OutputGuard};
 
-struct TempFile(PathBuf);
+pub(crate) struct TempFile(pub PathBuf);
 
 impl TempFile {
-    fn new(ext: &str) -> Self {
+    pub(crate) fn new(ext: &str) -> Self {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -258,9 +258,9 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Prompts the user for a target size in MB when `--target-mb` is omitted.
-pub fn prompt_target_mb() -> Result<Option<u64>> {
-    let script = r#"Add-Type -AssemblyName Microsoft.VisualBasic; $v = [Microsoft.VisualBasic.Interaction]::InputBox('Enter target size limit in MB (1 - 4096):', 'Fit to Size', '10'); Write-Output $v"#;
+/// Prompts the user for a target size in MB when `--custom` is used.
+pub fn prompt_target_mb() -> Result<Option<f64>> {
+    let script = r#"Add-Type -AssemblyName Microsoft.VisualBasic; $v = [Microsoft.VisualBasic.Interaction]::InputBox('Enter target size limit in MB (e.g. 2, 1.5, 10):', 'Fit to Size', '10'); Write-Output $v"#;
     let mut cmd = Command::new("powershell");
     #[cfg(windows)]
     {
@@ -273,11 +273,11 @@ pub fn prompt_target_mb() -> Result<Option<u64>> {
     if raw.is_empty() {
         return Ok(None);
     }
-    let val: u64 = raw
+    let val: f64 = raw
         .parse()
-        .with_context(|| format!("Invalid size '{raw}'. Please enter a whole number of MB (1-4096)."))?;
-    if !(1..=4096).contains(&val) {
-        bail!("Target size must be between 1 and 4096 MB");
+        .with_context(|| format!("Invalid size '{raw}'. Please enter a number of MB (> 0 and <= 4096)."))?;
+    if !val.is_finite() || val <= 0.0 || val > 4096.0 {
+        bail!("Target size must be greater than 0 and at most 4096 MB");
     }
     Ok(Some(val))
 }
@@ -296,7 +296,7 @@ mod tests {
         let payload = "Hello FitToSize! ".repeat(500);
         fs::write(&input, &payload).unwrap();
 
-        let budget = Budget::from_mb(1);
+        let budget = Budget::from_mb(1.0);
         let size = compress_zip(&input, &output, budget).unwrap();
         assert!(size < payload.len() as u64);
 
