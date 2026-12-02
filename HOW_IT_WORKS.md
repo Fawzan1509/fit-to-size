@@ -137,7 +137,9 @@ Writes strictly to `HKEY_CURRENT_USER` (no UAC elevation required):
   - `998_custom` → `"<exe>" --file "%1" --custom`
   - `999_custom_replace` → `"<exe>" --file "%1" --custom --replace`
 
-`--uninstall` removes `HKCU\Software\Classes\*\shell\FitToSize`, `HKCU\Software\Classes\AppUserModelId\FitToSize.App`, and any Start Menu shortcut while preserving `%LOCALAPPDATA%\FitToSize\log.txt` unless `--purge-logs` is also passed.
+`--install` also registers `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\FitToSize` (`DisplayName`, `DisplayVersion`, `DisplayIcon`, `InstallLocation`, `EstimatedSize`, `UninstallString = "<exe>" --uninstall-app`, `QuietUninstallString = "<exe>" --uninstall --purge-logs`) so **Fit to Size** appears in **Windows Settings → Apps → Installed apps** without admin rights.
+
+`--uninstall` removes `HKCU\Software\Classes\*\shell\FitToSize`, `HKCU\Software\Classes\AppUserModelId\FitToSize.App`, `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\FitToSize`, and any Start Menu shortcut while preserving `%LOCALAPPDATA%\FitToSize\log.txt` unless `--purge-logs` is also passed. Uninstalling from Windows Settings launches `--uninstall-app`, which confirms via `MessageBoxW`, removes all registry entries and logs, and exits cleanly.
 
 > On Windows 11, classic `HKCU\Software\Classes\*\shell` verbs appear under **Show more options** (Shift+F10). Promoting an item to the Windows 11 top-level menu requires a COM `IExplorerCommand` DLL + sparse MSIX identity package.
 

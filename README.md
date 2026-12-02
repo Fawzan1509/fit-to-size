@@ -58,7 +58,7 @@ Place `ffmpeg.exe` and `ffprobe.exe` next to `fit-to-size.exe` (or ensure both a
 
 On **Windows 11**, right-click a supported file and select **Show more options** → **Compress to...**.
 
-To remove the context menu and AUMID registration (keeping `%LOCALAPPDATA%\FitToSize\log.txt` intact):
+To uninstall, open **Windows Settings → Apps → Installed apps** and click **Uninstall** on **Fit to Size**, or run from PowerShell (keeping `%LOCALAPPDATA%\FitToSize\log.txt` intact unless `--purge-logs` is passed):
 
 ```powershell
 .\target\release\fit-to-size.exe --uninstall

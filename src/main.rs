@@ -39,7 +39,7 @@ fn parse_target_mb(s: &str) -> std::result::Result<f64, String> {
 
 #[derive(Parser)]
 #[command(name = "fit-to-size", version, about = "Right-click 'Compress to...' for Windows")]
-#[command(group(ArgGroup::new("action").required(true).args(["install", "uninstall", "file", "copy_only"])))]
+#[command(group(ArgGroup::new("action").required(true).args(["install", "uninstall", "uninstall_app", "file", "copy_only"])))]
 #[command(group(ArgGroup::new("target").args(["target_mb", "target_percent", "custom"])))]
 struct Cli {
     /// Add the Explorer context menu (current user, no admin needed)
@@ -56,9 +56,13 @@ struct Cli {
     )]
     presets: Vec<u64>,
 
-    /// Remove the Explorer context menu and toast AppUserModelID
+    /// Remove the Explorer context menu, toast AppUserModelID, and Windows Apps entry
     #[arg(long)]
     uninstall: bool,
+
+    /// Interactive uninstall flow launched from Windows Settings -> Apps
+    #[arg(long, hide = true)]
+    uninstall_app: bool,
 
     /// Also remove %LOCALAPPDATA%\FitToSize\log.txt when uninstalling
     #[arg(long, requires = "uninstall")]
@@ -198,6 +202,42 @@ fn interactive_setup() -> Result<()> {
     Ok(())
 }
 
+fn uninstall_from_windows_apps() -> Result<()> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO,
+    };
+
+    let choice = show_message_box(
+        "Uninstall Fit to Size?\n\n\
+         This will remove the Explorer 'Compress to...' context menu, \
+         Windows Apps entry, and Fit to Size logs.",
+        MB_YESNO | MB_ICONQUESTION,
+    );
+    if choice != IDYES {
+        return Ok(());
+    }
+
+    registry::uninstall()?;
+    log::purge()?;
+
+    let exe_note = std::env::current_exe()
+        .ok()
+        .map(|p| {
+            let s = p.to_string_lossy();
+            format!(
+                "\n\nYou can also delete the standalone executable if you no longer need it:\n{}",
+                s.trim_start_matches(r"\\?\")
+            )
+        })
+        .unwrap_or_default();
+
+    show_message_box(
+        &format!("Fit to Size has been uninstalled from Windows.{exe_note}"),
+        MB_OK | MB_ICONINFORMATION,
+    );
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<()> {
     if cli.install {
         let installed = registry::install(&cli.presets)?;
@@ -220,6 +260,9 @@ fn run(cli: Cli) -> Result<()> {
             notify::show(TITLE, "Context menu removed.");
         }
         return Ok(());
+    }
+    if cli.uninstall_app {
+        return uninstall_from_windows_apps();
     }
 
     if let Some(path) = cli.copy_only {
@@ -359,5 +402,8 @@ mod tests {
 
         let cli_copy = Cli::try_parse_from(["fit-to-size", "--copy-only", "out.mp4"]).unwrap();
         assert_eq!(cli_copy.copy_only, Some(PathBuf::from("out.mp4")));
+
+        let cli_uninst_app = Cli::try_parse_from(["fit-to-size", "--uninstall-app"]).unwrap();
+        assert!(cli_uninst_app.uninstall_app);
     }
 }
