@@ -1,0 +1,197 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod compressor;
+mod log;
+mod notify;
+mod queue;
+mod registry;
+
+use anyhow::{Context, Result};
+use clap::{ArgGroup, Parser, ValueEnum};
+use compressor::{extra, Outcome, TargetMode};
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ModeArg {
+    Smart,
+    Reencode,
+}
+
+impl From<ModeArg> for TargetMode {
+    fn from(value: ModeArg) -> Self {
+        match value {
+            ModeArg::Smart => TargetMode::Smart,
+            ModeArg::Reencode => TargetMode::Reencode,
+        }
+    }
+}
+
+#[derive(Parser)]
+#[command(name = "fit-to-size", version, about = "Right-click 'Compress to...' for Windows")]
+#[command(group(ArgGroup::new("action").required(true).args(["install", "uninstall", "file"])))]
+struct Cli {
+    /// Add the Explorer context menu (current user, no admin needed)
+    #[arg(long)]
+    install: bool,
+
+    /// Comma-separated preset limits in MB for --install (default: 2,10,25)
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "MB",
+        requires = "install",
+        value_parser = clap::value_parser!(u64).range(1..=4096)
+    )]
+    presets: Vec<u64>,
+
+    /// Remove the Explorer context menu and toast AppUserModelID
+    #[arg(long)]
+    uninstall: bool,
+
+    /// Also remove %LOCALAPPDATA%\FitToSize\log.txt when uninstalling
+    #[arg(long, requires = "uninstall")]
+    purge_logs: bool,
+
+    /// File to compress
+    #[arg(long, value_name = "PATH")]
+    file: Option<PathBuf>,
+
+    /// Size limit in MB (prompts if omitted)
+    #[arg(long, value_name = "MB", value_parser = clap::value_parser!(u64).range(1..=4096))]
+    target_mb: Option<u64>,
+
+    /// Move the original file to the Recycle Bin after successful compression
+    #[arg(long)]
+    replace: bool,
+
+    /// Compression mode: smart (skip if under limit, stream-copy when eligible) or reencode
+    #[arg(long, value_enum, default_value_t = ModeArg::Smart)]
+    mode: ModeArg,
+}
+
+const TITLE: &str = "Fit to Size";
+
+fn main() {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            log::error(&format!("CLI parse error: {e}"));
+            // No console in release builds, so surface parse errors as a toast.
+            notify::show(TITLE, &e.to_string());
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = run(cli) {
+        log::error(&format!("{e:#}"));
+        notify::show("Fit to Size: error", &format!("{e:#}"));
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    if cli.install {
+        let installed = registry::install(&cli.presets)?;
+        let list = installed
+            .iter()
+            .map(|mb| format!("{mb} MB"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        log::info(&format!("Context menu installed (presets: {list})"));
+        notify::show(TITLE, &format!("Context menu installed ({list})."));
+        return Ok(());
+    }
+    if cli.uninstall {
+        registry::uninstall()?;
+        if cli.purge_logs {
+            log::purge()?;
+            notify::show(TITLE, "Context menu and logs removed.");
+        } else {
+            log::info("Context menu removed");
+            notify::show(TITLE, "Context menu removed.");
+        }
+        return Ok(());
+    }
+
+    let file = cli.file.context("--file is required")?;
+    let mb = match cli.target_mb {
+        Some(mb) => mb,
+        None => match extra::prompt_target_mb()? {
+            Some(mb) => mb,
+            None => return Ok(()),
+        },
+    };
+
+    log::info(&format!(
+        "Queued compression for {} (target={mb} MB, replace={})",
+        file.display(),
+        cli.replace
+    ));
+    let _queue = queue::QueueGuard::acquire()?;
+
+    let outcome = compressor::compress(
+        &file,
+        mb,
+        cli.mode.into(),
+        || {
+            notify::show(TITLE, "Compressing...");
+        },
+        |msg| {
+            notify::show(TITLE, msg);
+        },
+    )?;
+
+    match outcome {
+        Outcome::AlreadySmall => {
+            log::info(&format!("Already under {mb} MB: {}", file.display()));
+            notify::show(TITLE, &format!("File is already under {mb} MB"));
+        }
+        Outcome::Done { output, size } => {
+            if cli.replace {
+                extra::move_to_recycle_bin(&file)?;
+                log::info(&format!("Moved original to Recycle Bin: {}", file.display()));
+            }
+            let name = output.file_name().unwrap_or_default().to_string_lossy();
+            log::info(&format!("Done ({size} bytes): {}", output.display()));
+            notify::show(
+                TITLE,
+                &format!("Done: {:.1} MB\n{name}", size as f64 / (1024.0 * 1024.0)),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_custom_presets_and_purge_logs() {
+        let cli = Cli::try_parse_from(["fit-to-size", "--install", "--presets", "5,15,50"]).unwrap();
+        assert!(cli.install);
+        assert_eq!(cli.presets, vec![5, 15, 50]);
+
+        let cli_def = Cli::try_parse_from(["fit-to-size", "--install"]).unwrap();
+        assert!(cli_def.install);
+        assert!(cli_def.presets.is_empty());
+
+        let cli_uninst = Cli::try_parse_from(["fit-to-size", "--uninstall"]).unwrap();
+        assert!(cli_uninst.uninstall);
+        assert!(!cli_uninst.purge_logs);
+
+        let cli_purge = Cli::try_parse_from(["fit-to-size", "--uninstall", "--purge-logs"]).unwrap();
+        assert!(cli_purge.uninstall);
+        assert!(cli_purge.purge_logs);
+
+        assert!(Cli::try_parse_from(["fit-to-size", "--presets", "5"]).is_err());
+        assert!(Cli::try_parse_from(["fit-to-size", "--purge-logs"]).is_err());
+
+        let cli_smart = Cli::try_parse_from(["fit-to-size", "--file", "a.mp4", "--target-mb", "2"]).unwrap();
+        assert_eq!(cli_smart.mode, ModeArg::Smart);
+        let cli_reencode = Cli::try_parse_from([
+            "fit-to-size", "--file", "a.mp4", "--target-mb", "2", "--mode", "reencode",
+        ])
+        .unwrap();
+        assert_eq!(cli_reencode.mode, ModeArg::Reencode);
+    }
+}

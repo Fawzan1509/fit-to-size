@@ -1,0 +1,56 @@
+# Rust build artifacts (keep Cargo.lock for reproducible binary builds)
+/target/
+**/*.rs.bk
+
+# Windows binaries, debug symbols, and bundled runtime executables
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+
+# Local logs and temporary files
+*.log
+log.txt
+log.old.txt
+*.tmp
+*.bak
+
+# Sample / test media and compressed output files
+*_2mb.*
+*_10mb.*
+*_25mb.*
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.bmp
+*.tif
+*.tiff
+*.heic
+*.heif
+*.avif
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.avi
+*.gif
+*.mp3
+*.wav
+*.flac
+*.m4a
+*.aac
+*.ogg
+*.opus
+*.pdf
+*.zip
+
+# Windows Explorer, macOS, and IDE files
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
