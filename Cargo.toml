@@ -20,6 +20,7 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 # Image codecs are painfully slow in unoptimized builds; this keeps `cargo test` fast.

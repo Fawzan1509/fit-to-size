@@ -72,6 +72,15 @@ struct Cli {
 const TITLE: &str = "Fit to Size";
 
 fn main() {
+    if std::env::args_os().len() <= 1 {
+        if let Err(e) = interactive_setup() {
+            log::error(&format!("{e:#}"));
+            notify::show("Fit to Size: error", &format!("{e:#}"));
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(e) => {
@@ -86,6 +95,75 @@ fn main() {
         notify::show("Fit to Size: error", &format!("{e:#}"));
         std::process::exit(1);
     }
+}
+
+fn show_message_box(text: &str, flags: u32) -> i32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW;
+    let title_w: Vec<u16> = TITLE.encode_utf16().chain(Some(0)).collect();
+    let text_w: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    unsafe { MessageBoxW(std::ptr::null_mut(), text_w.as_ptr(), title_w.as_ptr(), flags) }
+}
+
+fn interactive_setup() -> Result<()> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IDNO, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, MB_YESNOCANCEL,
+    };
+
+    if registry::is_installed() {
+        let choice = show_message_box(
+            "Fit to Size is already installed in your Explorer right-click menu.\n\n\
+             How to use:\n\
+             Right-click a supported file -> Show more options -> Compress to...\n\n\
+             - Click Yes to reinstall/refresh the menu\n\
+             - Click No to uninstall the menu\n\
+             - Click Cancel to close",
+            MB_YESNOCANCEL | MB_ICONINFORMATION,
+        );
+        match choice {
+            IDYES => {
+                let installed = registry::install(&[])?;
+                let list = installed
+                    .iter()
+                    .map(|mb| format!("{mb} MB"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                log::info(&format!("Context menu reinstalled via GUI ({list})"));
+                show_message_box(
+                    &format!("Context menu reinstalled ({list}).\n\nRight-click any supported file -> Show more options -> Compress to..."),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            }
+            IDNO => {
+                registry::uninstall()?;
+                log::info("Context menu removed via GUI");
+                show_message_box(
+                    "Context menu removed. Your log file was preserved.",
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            }
+            _ => {}
+        }
+    } else {
+        let choice = show_message_box(
+            "Fit to Size adds 'Compress to...' to your Windows Explorer right-click menu.\n\n\
+             Install the context menu for your current user now?",
+            MB_YESNO | MB_ICONQUESTION,
+        );
+        if choice == IDYES {
+            let installed = registry::install(&[])?;
+            let list = installed
+                .iter()
+                .map(|mb| format!("{mb} MB"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            log::info(&format!("Context menu installed via GUI ({list})"));
+            show_message_box(
+                &format!("Context menu installed ({list})!\n\nOn Windows 11, right-click any supported file -> Show more options -> Compress to..."),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+    }
+    Ok(())
 }
 
 fn run(cli: Cli) -> Result<()> {

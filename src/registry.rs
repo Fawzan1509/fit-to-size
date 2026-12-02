@@ -25,6 +25,11 @@ struct InstallSpec {
     aumid_icon_uri: String,
 }
 
+pub fn is_installed() -> bool {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    hkcu.open_subkey(ROOT).is_ok()
+}
+
 pub fn install(presets: &[u64]) -> Result<Vec<u64>> {
     let exe = std::env::current_exe()?;
     let exe = exe.to_string_lossy();
