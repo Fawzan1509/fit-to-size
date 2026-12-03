@@ -37,15 +37,25 @@ pub fn compress_file(path: &Path, target: usize) -> Result<Encoded> {
 }
 
 pub fn compress_image(img: &DynamicImage, target: usize) -> Result<Encoded> {
-    if has_transparency(img) {
-        shrink_png(&img.to_rgba8(), target)
-    } else {
-        shrink_jpeg(&img.to_rgb8(), target)
+    match img {
+        DynamicImage::ImageRgb8(rgb) => shrink_jpeg(rgb, target),
+        DynamicImage::ImageRgba8(rgba) => {
+            if rgba.pixels().any(|p| p[3] < 255) {
+                shrink_png(rgba, target)
+            } else {
+                shrink_jpeg(&img.to_rgb8(), target)
+            }
+        }
+        other if other.color().has_alpha() => {
+            let rgba = other.to_rgba8();
+            if rgba.pixels().any(|p| p[3] < 255) {
+                shrink_png(&rgba, target)
+            } else {
+                shrink_jpeg(&DynamicImage::ImageRgba8(rgba).into_rgb8(), target)
+            }
+        }
+        other => shrink_jpeg(&other.to_rgb8(), target),
     }
-}
-
-fn has_transparency(img: &DynamicImage) -> bool {
-    img.color().has_alpha() && img.to_rgba8().pixels().any(|p| p[3] < 255)
 }
 
 fn scaled_dims(w: u32, h: u32, scale: f64) -> (u32, u32) {
@@ -93,9 +103,30 @@ fn shrink_jpeg(rgb: &RgbImage, target: usize) -> Result<Encoded> {
             resized = imageops::resize(rgb, w, h, FilterType::Lanczos3);
             &resized
         };
-        match search_quality(current, target)? {
+
+        let search_hi = if scale == 1.0 {
+            let q95 = encode_jpeg(current, MAX_QUALITY)?;
+            if q95.len() <= target {
+                return Ok(Encoded {
+                    bytes: q95,
+                    ext: "jpg",
+                });
+            }
+            last_attempt = Some((w, h, q95.len()));
+            MAX_QUALITY - 1
+        } else {
+            MAX_QUALITY
+        };
+
+        match search_quality(current, target, MIN_QUALITY, search_hi)? {
             QualitySearch::Fit(bytes) => return Ok(Encoded { bytes, ext: "jpg" }),
-            QualitySearch::TooLarge(min_bytes) => last_attempt = Some((w, h, min_bytes)),
+            QualitySearch::TooLarge(min_bytes) => {
+                let best = match last_attempt {
+                    Some((pw, ph, prev)) if pw == w && ph == h => prev.min(min_bytes),
+                    _ => min_bytes,
+                };
+                last_attempt = Some((w, h, best));
+            }
         }
         scale *= SCALE_STEP;
     }
@@ -106,10 +137,9 @@ enum QualitySearch {
     TooLarge(usize),
 }
 
-/// Binary search for the highest quality in 10..=95 that fits (at most 7 encodes).
+/// Binary search for the highest quality in `lo..=hi` that fits (at most 7 encodes).
 /// Everything stays in memory.
-fn search_quality(img: &RgbImage, target: usize) -> Result<QualitySearch> {
-    let (mut lo, mut hi) = (MIN_QUALITY, MAX_QUALITY);
+fn search_quality(img: &RgbImage, target: usize, mut lo: u8, mut hi: u8) -> Result<QualitySearch> {
     let mut best = None;
     let mut smallest_seen = usize::MAX;
     while lo <= hi {
@@ -149,7 +179,12 @@ fn shrink_png(rgba: &RgbaImage, target: usize) -> Result<Encoded> {
     loop {
         let (w, h) = scaled_dims(ow, oh, scale);
         if w < MIN_DIMENSION || h < MIN_DIMENSION {
-            return Err(floor_error("transparent PNG", (ow, oh), target, last_attempt));
+            return Err(floor_error(
+                "transparent PNG",
+                (ow, oh),
+                target,
+                last_attempt,
+            ));
         }
         let resized;
         let current: &RgbaImage = if scale == 1.0 {
@@ -162,7 +197,10 @@ fn shrink_png(rgba: &RgbaImage, target: usize) -> Result<Encoded> {
         PngEncoder::new_with_quality(&mut buf, CompressionType::Best, PngFilter::Adaptive)
             .write_image(current.as_raw(), w, h, ExtendedColorType::Rgba8)?;
         if buf.len() <= target {
-            return Ok(Encoded { bytes: buf, ext: "png" });
+            return Ok(Encoded {
+                bytes: buf,
+                ext: "png",
+            });
         }
         last_attempt = Some((w, h, buf.len()));
         scale *= SCALE_STEP;
@@ -179,7 +217,11 @@ mod tests {
         DynamicImage::ImageRgb8(RgbImage::from_fn(w, h, |x, y| {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             let n = (state >> 24) as u8;
-            Rgb([n, n.wrapping_add((x / 4) as u8), n.wrapping_add((y / 4) as u8)])
+            Rgb([
+                n,
+                n.wrapping_add((x / 4) as u8),
+                n.wrapping_add((y / 4) as u8),
+            ])
         }))
     }
 
@@ -217,7 +259,10 @@ mod tests {
         let out = compress_image(&img, target).unwrap();
         assert_eq!(out.ext, "png");
         assert!(out.bytes.len() <= target);
-        assert!(image::load_from_memory(&out.bytes).unwrap().color().has_alpha());
+        assert!(image::load_from_memory(&out.bytes)
+            .unwrap()
+            .color()
+            .has_alpha());
     }
 
     #[test]
@@ -243,6 +288,57 @@ mod tests {
     fn impossible_tiny_target_errors_cleanly() {
         let img = noisy_rgb(200, 200);
         let err = compress_image(&img, 100).err().unwrap().to_string();
-        assert!(err.contains("minimum 32px resolution floor"), "unexpected error: {err}");
+        assert!(
+            err.contains("minimum 32px resolution floor"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn opaque_rgba_image_produces_jpeg_and_keeps_dimensions() {
+        let img = DynamicImage::ImageRgba8(RgbaImage::from_fn(400, 300, |x, y| {
+            Rgba([(x % 250) as u8, (y % 250) as u8, 180, 255])
+        }));
+        let out = compress_image(&img, 500_000).unwrap();
+        assert_eq!(out.ext, "jpg");
+        let decoded = image::load_from_memory(&out.bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (400, 300));
+    }
+
+    #[test]
+    fn luma_alpha_transparent_image_stays_png_and_opaque_luma_alpha_becomes_jpeg() {
+        use image::{ImageBuffer, LumaA};
+
+        let trans = DynamicImage::ImageLumaA8(ImageBuffer::from_fn(200, 200, |x, _| {
+            LumaA([120, if x < 100 { 100 } else { 255 }])
+        }));
+        let trans_out = compress_image(&trans, 200_000).unwrap();
+        assert_eq!(trans_out.ext, "png");
+
+        let opaque = DynamicImage::ImageLumaA8(ImageBuffer::from_fn(200, 200, |x, _| {
+            LumaA([(x % 255) as u8, 255])
+        }));
+        let opaque_out = compress_image(&opaque, 200_000).unwrap();
+        assert_eq!(opaque_out.ext, "jpg");
+    }
+
+    #[test]
+    fn q95_fast_path_and_highest_quality_selection_below_q95() {
+        let img = noisy_rgb(600, 400);
+        let rgb = img.as_rgb8().unwrap();
+        let q95 = encode_jpeg(rgb, 95).unwrap();
+        let q94 = encode_jpeg(rgb, 94).unwrap();
+        assert!(q94.len() < q95.len(), "expected Q94 < Q95 for noisy RGB");
+
+        // Generous target returns exact Q95 output
+        let fast = compress_image(&img, q95.len()).unwrap();
+        assert_eq!(fast.ext, "jpg");
+        assert_eq!(fast.bytes.len(), q95.len());
+
+        // Target between Q94 and Q95 skips redundant Q95 and selects Q94
+        let mid_target = q94.len();
+        let searched = compress_image(&img, mid_target).unwrap();
+        assert_eq!(searched.ext, "jpg");
+        assert_eq!(searched.bytes.len(), q94.len());
     }
 }

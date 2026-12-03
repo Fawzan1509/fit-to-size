@@ -48,7 +48,13 @@ pub fn plan_with_cap(
     has_audio: bool,
     source_video_kbps: Option<u64>,
 ) -> Result<Plan> {
-    plan_for("video", target_bytes, duration_secs, has_audio, source_video_kbps)
+    plan_for(
+        "video",
+        target_bytes,
+        duration_secs,
+        has_audio,
+        source_video_kbps,
+    )
 }
 
 pub fn plan_for(
@@ -149,7 +155,7 @@ pub(crate) fn probe_duration(input: &Path) -> Result<f64> {
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {
             if let Ok(d) = line.trim().parse::<f64>() {
-                if d > 0.0 {
+                if d.is_finite() && d > 0.0 {
                     return Ok(d);
                 }
             }
@@ -190,102 +196,209 @@ pub(crate) fn probe_dimensions(input: &Path) -> Result<(u32, u32)> {
     }
 }
 
-fn probe_has_audio(input: &Path) -> Result<bool> {
+#[derive(Default)]
+struct StreamProps {
+    codec_type: Option<String>,
+    codec_name: Option<String>,
+    duration: Option<f64>,
+    bps: Option<u64>,
+}
+
+enum ProbeSection {
+    None,
+    Stream(StreamProps),
+    Format,
+}
+
+fn parse_positive_duration(val: &str) -> Option<f64> {
+    let d: f64 = val.trim().parse().ok()?;
+    (d.is_finite() && d > 0.0).then_some(d)
+}
+
+fn parse_positive_bps(val: &str) -> Option<u64> {
+    let bps: u64 = val.trim().parse().ok()?;
+    (bps > 0).then_some(bps)
+}
+
+struct ProbeAccumulator {
+    format_duration: Option<f64>,
+    format_bps: Option<u64>,
+    seen_video: bool,
+    video_codec: Option<String>,
+    video_stream_bps: Option<u64>,
+    video_duration: Option<f64>,
+    has_audio: bool,
+    // Tracks the sum of all audio bitrates only if every audio stream reports a valid positive value.
+    audio_total_bps: Option<u64>,
+    audio_duration: Option<f64>,
+}
+
+impl Default for ProbeAccumulator {
+    fn default() -> Self {
+        Self {
+            format_duration: None,
+            format_bps: None,
+            seen_video: false,
+            video_codec: None,
+            video_stream_bps: None,
+            video_duration: None,
+            has_audio: false,
+            audio_total_bps: Some(0),
+            audio_duration: None,
+        }
+    }
+}
+
+impl ProbeAccumulator {
+    fn commit_stream(&mut self, props: StreamProps) {
+        let Some(kind) = props.codec_type.as_deref() else {
+            return;
+        };
+        if kind.eq_ignore_ascii_case("video") {
+            if !self.seen_video {
+                self.seen_video = true;
+                self.video_codec = props.codec_name;
+                self.video_stream_bps = props.bps;
+            }
+            if self.video_duration.is_none() {
+                self.video_duration = props.duration;
+            }
+        } else if kind.eq_ignore_ascii_case("audio") {
+            self.has_audio = true;
+            self.audio_total_bps = match (self.audio_total_bps, props.bps) {
+                (Some(sum), Some(bps)) => sum.checked_add(bps),
+                _ => None,
+            };
+            if self.audio_duration.is_none() {
+                self.audio_duration = props.duration;
+            }
+        }
+    }
+}
+
+pub(crate) fn parse_probe_output(text: &str) -> Result<MediaInfo> {
+    let mut section = ProbeSection::None;
+    let mut acc = ProbeAccumulator::default();
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match line {
+            "[STREAM]" => {
+                if let ProbeSection::Stream(prev) =
+                    std::mem::replace(&mut section, ProbeSection::Stream(StreamProps::default()))
+                {
+                    acc.commit_stream(prev);
+                }
+                continue;
+            }
+            "[/STREAM]" => {
+                if let ProbeSection::Stream(prev) =
+                    std::mem::replace(&mut section, ProbeSection::None)
+                {
+                    acc.commit_stream(prev);
+                }
+                continue;
+            }
+            "[FORMAT]" => {
+                if let ProbeSection::Stream(prev) =
+                    std::mem::replace(&mut section, ProbeSection::Format)
+                {
+                    acc.commit_stream(prev);
+                }
+                continue;
+            }
+            "[/FORMAT]" => {
+                section = ProbeSection::None;
+                continue;
+            }
+            _ => {}
+        }
+
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if val.is_empty() || val.eq_ignore_ascii_case("N/A") {
+            continue;
+        }
+
+        match &mut section {
+            ProbeSection::Stream(props) => match key {
+                "codec_type" => props.codec_type = Some(val.to_string()),
+                "codec_name" => props.codec_name = Some(val.to_string()),
+                "duration" if props.duration.is_none() => {
+                    props.duration = parse_positive_duration(val);
+                }
+                "bit_rate" if props.bps.is_none() => {
+                    props.bps = parse_positive_bps(val);
+                }
+                _ => {}
+            },
+            ProbeSection::Format => match key {
+                "duration" if acc.format_duration.is_none() => {
+                    acc.format_duration = parse_positive_duration(val);
+                }
+                "bit_rate" if acc.format_bps.is_none() => {
+                    acc.format_bps = parse_positive_bps(val);
+                }
+                _ => {}
+            },
+            ProbeSection::None => {}
+        }
+    }
+
+    if let ProbeSection::Stream(prev) = section {
+        acc.commit_stream(prev);
+    }
+
+    let duration = acc
+        .format_duration
+        .or(acc.video_duration)
+        .or(acc.audio_duration)
+        .context("ffprobe returned no usable duration")?;
+
+    let stream_kbps = acc
+        .video_stream_bps
+        .map(|bps| bps / 1000)
+        .filter(|&k| k > 0);
+    let video_kbps = stream_kbps.or_else(|| {
+        let fb = acc.format_bps?;
+        let audio_bps = if acc.has_audio {
+            acc.audio_total_bps?
+        } else {
+            0
+        };
+        let video_bps = fb.checked_sub(audio_bps)?;
+        let kbps = video_bps / 1000;
+        (kbps > 0).then_some(kbps)
+    });
+
+    Ok(MediaInfo {
+        duration,
+        has_audio: acc.has_audio,
+        video_kbps,
+        video_codec: acc.video_codec,
+    })
+}
+
+pub fn probe_media(input: &Path) -> Result<MediaInfo> {
     let mut cmd = hidden_command(tool_path("ffprobe"));
     cmd.args([
         "-v",
         "error",
-        "-select_streams",
-        "a:0",
         "-show_entries",
-        "stream=codec_type",
+        "format=duration,bit_rate:stream=codec_type,codec_name,duration,bit_rate",
         "-of",
-        "csv=p=0",
+        "default=noprint_wrappers=0",
         "-i",
     ])
     .arg(input);
     let out = run_checked(cmd)?;
-    Ok(!String::from_utf8_lossy(&out.stdout).trim().is_empty())
-}
-
-fn probe_video_stream(input: &Path) -> (Option<String>, Option<u64>) {
-    let mut cmd = hidden_command(tool_path("ffprobe"));
-    cmd.args([
-        "-v",
-        "error",
-        "-select_streams",
-        "v:0",
-        "-show_entries",
-        "stream=codec_name,bit_rate",
-        "-of",
-        "csv=p=0",
-        "-i",
-    ])
-    .arg(input);
-    let Ok(out) = run_checked(cmd) else {
-        return (None, None);
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().next().unwrap_or("").trim();
-    let mut parts = line.split(',');
-    let codec = parts
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "N/A")
-        .map(str::to_string);
-    let mut kbps = parts
-        .next()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .map(|bps| bps / 1000)
-        .filter(|&k| k > 0);
-    if kbps.is_none() {
-        kbps = probe_fallback_video_kbps(input);
-    }
-    (codec, kbps)
-}
-
-fn probe_fallback_video_kbps(input: &Path) -> Option<u64> {
-    let format_bps = probe_bps(input, "format=bit_rate")?;
-    let audio_bps = probe_bps(input, "stream=bit_rate").unwrap_or(0);
-    let video_bps = format_bps.saturating_sub(audio_bps);
-    let kbps = video_bps / 1000;
-    (kbps > 0).then_some(kbps)
-}
-
-fn probe_bps(input: &Path, entry: &str) -> Option<u64> {
-    let mut cmd = hidden_command(tool_path("ffprobe"));
-    cmd.args(["-v", "error"]);
-    if entry.starts_with("stream=") {
-        cmd.args(["-select_streams", "a:0"]);
-    }
-    cmd.args([
-        "-show_entries",
-        entry,
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-        "-i",
-    ])
-    .arg(input);
-    let out = run_checked(cmd).ok()?;
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .next()?
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .filter(|&b| b > 0)
-}
-
-pub fn probe_media(input: &Path) -> Result<MediaInfo> {
-    let duration = probe_duration(input)?;
-    let has_audio = probe_has_audio(input)?;
-    let (video_codec, video_kbps) = probe_video_stream(input);
-    Ok(MediaInfo {
-        duration,
-        has_audio,
-        video_kbps,
-        video_codec,
-    })
+    parse_probe_output(&String::from_utf8_lossy(&out.stdout))
 }
 
 // ---------- GPU hardware encoder probing (1-frame test encode) ----------
@@ -315,7 +428,10 @@ fn test_hw_encoder(encoder: &str) -> bool {
 fn probe_working_hw_encoder() -> Option<&'static str> {
     static WORKING: OnceLock<Option<&'static str>> = OnceLock::new();
     *WORKING.get_or_init(|| {
-        let found = HW_ENCODERS.iter().copied().find(|&enc| test_hw_encoder(enc));
+        let found = HW_ENCODERS
+            .iter()
+            .copied()
+            .find(|&enc| test_hw_encoder(enc));
         match found {
             Some(enc) => crate::log::info(&format!("Detected working hardware encoder: {enc}")),
             None => crate::log::info("No working GPU H.264 encoder detected; using libx264"),
@@ -387,7 +503,13 @@ impl ProgressState {
         self.last_pct = 0;
     }
 
-    fn format_progress(attempt: u32, max_attempts: u32, pass: u8, total_passes: u8, pct: u8) -> String {
+    fn format_progress(
+        attempt: u32,
+        max_attempts: u32,
+        pass: u8,
+        total_passes: u8,
+        pct: u8,
+    ) -> String {
         match (attempt > 1, total_passes > 1) {
             (true, true) => format!(
                 "Compressing (attempt {attempt}/{max_attempts}, pass {pass}/{total_passes} — {pct}%)..."
@@ -407,8 +529,7 @@ impl ProgressState {
         pct: u8,
         on_progress: &mut dyn FnMut(&str),
     ) {
-        if self.last_emit.elapsed() >= self.min_interval
-            && pct >= self.last_pct.saturating_add(15)
+        if self.last_emit.elapsed() >= self.min_interval && pct >= self.last_pct.saturating_add(15)
         {
             self.last_emit = Instant::now();
             self.last_pct = pct;
@@ -513,9 +634,10 @@ struct EncodeJob<'a> {
 }
 
 fn build_x264_pass_cmd(job: &EncodeJob<'_>, log: &PassLog, pass: u8) -> Command {
+    let preset = if pass == 1 { "veryfast" } else { "medium" };
     let mut c = ffmpeg_base(job.input);
     c.args([
-        "-map", "0:v:0", "-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p", "-b:v",
+        "-map", "0:v:0", "-c:v", "libx264", "-preset", preset, "-pix_fmt", "yuv420p", "-b:v",
     ])
     .arg(format!("{}k", job.plan.video_kbps));
     if let Some(vf) = vf_filter(job.plan.max_height) {
@@ -536,13 +658,29 @@ fn encode_two_pass_x264(
 
     let mut pass1 = build_x264_pass_cmd(job, &log, 1);
     pass1.args(["-an", "-f", "null", "NUL"]);
-    run_with_progress(pass1, job.duration, job.attempt, 0, 2, progress, on_progress)?;
+    run_with_progress(
+        pass1,
+        job.duration,
+        job.attempt,
+        0,
+        2,
+        progress,
+        on_progress,
+    )?;
 
     let mut pass2 = build_x264_pass_cmd(job, &log, 2);
     apply_audio_args(&mut pass2, job.plan.audio_kbps);
     apply_faststart_args(&mut pass2);
     pass2.arg(job.output);
-    run_with_progress(pass2, job.duration, job.attempt, 1, 2, progress, on_progress)?;
+    run_with_progress(
+        pass2,
+        job.duration,
+        job.attempt,
+        1,
+        2,
+        progress,
+        on_progress,
+    )?;
     Ok(())
 }
 
@@ -551,12 +689,14 @@ fn build_hw_video_cmd(encoder: &str, job: &EncodeJob<'_>) -> Command {
     let bufsize = job.plan.video_kbps.saturating_mul(2);
 
     let mut c = ffmpeg_base(job.input);
-    c.args(["-map", "0:v:0", "-c:v", encoder, "-pix_fmt", "yuv420p", "-b:v"])
-        .arg(format!("{}k", job.plan.video_kbps))
-        .arg("-maxrate")
-        .arg(format!("{maxrate}k"))
-        .arg("-bufsize")
-        .arg(format!("{bufsize}k"));
+    c.args([
+        "-map", "0:v:0", "-c:v", encoder, "-pix_fmt", "yuv420p", "-b:v",
+    ])
+    .arg(format!("{}k", job.plan.video_kbps))
+    .arg("-maxrate")
+    .arg(format!("{maxrate}k"))
+    .arg("-bufsize")
+    .arg(format!("{bufsize}k"));
     if encoder == "h264_nvenc" {
         c.args(["-multipass", "fullres"]);
     }
@@ -705,7 +845,8 @@ pub fn compress_video(
                 info.video_kbps,
                 audio_kbps
             ));
-            if let Ok(Some(size)) = try_stream_copy(input, output, audio_kbps, budget, keep_metadata)
+            if let Ok(Some(size)) =
+                try_stream_copy(input, output, audio_kbps, budget, keep_metadata)
             {
                 crate::log::info(&format!(
                     "Stream-copy fast path succeeded ({})",
@@ -726,7 +867,13 @@ pub fn compress_video(
             &mut progress,
             on_progress,
             |target, attempt, state, cb| {
-                let p = plan_for("video", target, info.duration, info.has_audio, info.video_kbps)?;
+                let p = plan_for(
+                    "video",
+                    target,
+                    info.duration,
+                    info.has_audio,
+                    info.video_kbps,
+                )?;
                 let job = EncodeJob {
                     input,
                     output,
@@ -761,7 +908,13 @@ pub fn compress_video(
         &mut progress,
         on_progress,
         |target, attempt, state, cb| {
-            let p = plan_for("video", target, info.duration, info.has_audio, info.video_kbps)?;
+            let p = plan_for(
+                "video",
+                target,
+                info.duration,
+                info.has_audio,
+                info.video_kbps,
+            )?;
             let job = EncodeJob {
                 input,
                 output,
@@ -789,7 +942,14 @@ mod tests {
     fn normal_video_gets_128k_audio_and_no_downscale() {
         // 9.5 MiB over 60 s ≈ 1328 kbps total
         let p = plan(9_961_472, 60.0, true).unwrap();
-        assert_eq!(p, Plan { video_kbps: 1200, audio_kbps: 128, max_height: None });
+        assert_eq!(
+            p,
+            Plan {
+                video_kbps: 1200,
+                audio_kbps: 128,
+                max_height: None
+            }
+        );
     }
 
     #[test]
@@ -857,8 +1017,12 @@ mod tests {
         };
         let nvenc_args = cmd_args(&build_hw_video_cmd("h264_nvenc", &job_strip));
         assert!(nvenc_args.windows(2).any(|w| w == ["-map_metadata", "-1"]));
-        assert!(nvenc_args.windows(2).any(|w| w == ["-movflags", "+faststart"]));
-        assert!(nvenc_args.windows(2).any(|w| w == ["-multipass", "fullres"]));
+        assert!(nvenc_args
+            .windows(2)
+            .any(|w| w == ["-movflags", "+faststart"]));
+        assert!(nvenc_args
+            .windows(2)
+            .any(|w| w == ["-multipass", "fullres"]));
         assert!(nvenc_args.windows(2).any(|w| w == ["-maxrate", "1200k"]));
         assert!(nvenc_args.windows(2).any(|w| w == ["-bufsize", "2000k"]));
 
@@ -870,12 +1034,321 @@ mod tests {
         let qsv_args = cmd_args(&build_hw_video_cmd("h264_qsv", &job_keep));
         assert!(!qsv_args.windows(2).any(|w| w == ["-map_metadata", "-1"]));
         assert!(!qsv_args.iter().any(|a| a == "-multipass"));
-        assert!(qsv_args.windows(2).any(|w| w == ["-movflags", "+faststart"]));
+        assert!(qsv_args
+            .windows(2)
+            .any(|w| w == ["-movflags", "+faststart"]));
 
         // Stream copy strips metadata & sets faststart
         let copy_args = cmd_args(&build_stream_copy_cmd(input, output, 96, false));
         assert!(copy_args.windows(2).any(|w| w == ["-map_metadata", "-1"]));
-        assert!(copy_args.windows(2).any(|w| w == ["-movflags", "+faststart"]));
+        assert!(copy_args
+            .windows(2)
+            .any(|w| w == ["-movflags", "+faststart"]));
+
+        // Software 2-pass libx264 uses veryfast for pass 1 and medium for pass 2
+        let log = PassLog::new();
+        let p1_args = cmd_args(&build_x264_pass_cmd(&job_strip, &log, 1));
+        assert!(p1_args.windows(2).any(|w| w == ["-preset", "veryfast"]));
+        assert!(p1_args.windows(2).any(|w| w == ["-pass", "1"]));
+        assert!(p1_args.windows(2).any(|w| w == ["-map_metadata", "-1"]));
+
+        let p2_args = cmd_args(&build_x264_pass_cmd(&job_strip, &log, 2));
+        assert!(p2_args.windows(2).any(|w| w == ["-preset", "medium"]));
+        assert!(p2_args.windows(2).any(|w| w == ["-pass", "2"]));
+    }
+
+    #[test]
+    fn parse_probe_normal_video_with_audio() {
+        let out = "\
+[STREAM]
+codec_name=h264
+codec_type=video
+duration=60.500000
+bit_rate=1500000
+[/STREAM]
+[STREAM]
+codec_name=aac
+codec_type=audio
+duration=60.500000
+bit_rate=128000
+[/STREAM]
+[FORMAT]
+duration=60.500000
+bit_rate=1635000
+[/FORMAT]
+";
+        let info = parse_probe_output(out).unwrap();
+        assert_eq!(info.duration, 60.5);
+        assert!(info.has_audio);
+        assert_eq!(info.video_codec.as_deref(), Some("h264"));
+        assert_eq!(info.video_kbps, Some(1500));
+    }
+
+    #[test]
+    fn parse_probe_video_without_audio() {
+        let out = "\
+[STREAM]
+codec_name=hevc
+codec_type=video
+duration=12.0
+bit_rate=900000
+[/STREAM]
+[FORMAT]
+duration=12.0
+bit_rate=905000
+[/FORMAT]
+";
+        let info = parse_probe_output(out).unwrap();
+        assert_eq!(info.duration, 12.0);
+        assert!(!info.has_audio);
+        assert_eq!(info.video_codec.as_deref(), Some("hevc"));
+        assert_eq!(info.video_kbps, Some(900));
+    }
+
+    #[test]
+    fn parse_probe_handles_na_invalid_values_and_stream_duration_fallback() {
+        let out = "\
+[STREAM]
+codec_type=video
+codec_name=vp9
+duration=42.25
+bit_rate=N/A
+[/STREAM]
+[STREAM]
+codec_type=audio
+codec_name=opus
+duration=N/A
+bit_rate=-500
+[/STREAM]
+[FORMAT]
+duration=N/A
+bit_rate=0
+[/FORMAT]
+";
+        let info = parse_probe_output(out).unwrap();
+        assert_eq!(info.duration, 42.25);
+        assert!(info.has_audio);
+        assert_eq!(info.video_codec.as_deref(), Some("vp9"));
+        assert_eq!(info.video_kbps, None);
+    }
+
+    #[test]
+    fn parse_probe_derives_video_bitrate_from_format_minus_audio() {
+        let out = "\
+[STREAM]
+codec_type=video
+codec_name=h264
+duration=N/A
+bit_rate=N/A
+[/STREAM]
+[STREAM]
+codec_type=audio
+codec_name=aac
+duration=30.0
+bit_rate=128000
+[/STREAM]
+[FORMAT]
+duration=30.0
+bit_rate=1128000
+[/FORMAT]
+";
+        let info = parse_probe_output(out).unwrap();
+        assert_eq!(info.duration, 30.0);
+        assert!(info.has_audio);
+        assert_eq!(info.video_kbps, Some(1000));
+
+        // Non-positive derived bitrate returns None instead of Some(0)
+        let too_small = "\
+[STREAM]
+codec_type=video
+codec_name=h264
+bit_rate=N/A
+[/STREAM]
+[STREAM]
+codec_type=audio
+codec_name=aac
+bit_rate=128000
+[/STREAM]
+[FORMAT]
+duration=30.0
+bit_rate=100000
+[/FORMAT]
+";
+        assert_eq!(parse_probe_output(too_small).unwrap().video_kbps, None);
+    }
+
+    #[test]
+    fn parse_probe_multi_audio_subtracts_all_known_bitrates() {
+        let out = "\
+[STREAM]
+codec_type=video
+codec_name=h264
+bit_rate=N/A
+[/STREAM]
+[STREAM]
+codec_type=audio
+codec_name=aac
+bit_rate=128000
+[/STREAM]
+[STREAM]
+codec_type=audio
+codec_name=ac3
+bit_rate=192000
+[/STREAM]
+[FORMAT]
+duration=25.0
+bit_rate=1320000
+[/FORMAT]
+";
+        let info = parse_probe_output(out).unwrap();
+        assert!(info.has_audio);
+        assert_eq!(info.video_kbps, Some(1000));
+
+        // Subtraction leaving < 1000 bps or <= 0 bps returns None
+        let sub_kbps = "\
+[STREAM]
+codec_type=video
+codec_name=h264
+bit_rate=N/A
+[/STREAM]
+[STREAM]
+codec_type=audio
+codec_name=aac
+bit_rate=128000
+[/STREAM]
+[STREAM]
+codec_type=audio
+codec_name=aac
+bit_rate=192000
+[/STREAM]
+[FORMAT]
+duration=25.0
+bit_rate=320500
+[/FORMAT]
+";
+        assert_eq!(parse_probe_output(sub_kbps).unwrap().video_kbps, None);
+    }
+
+    #[test]
+    fn parse_probe_multi_audio_with_unknown_bitrate_returns_none() {
+        let out = "\
+[STREAM]
+codec_type=video
+codec_name=h264
+bit_rate=N/A
+[/STREAM]
+[STREAM]
+codec_type=audio
+codec_name=aac
+bit_rate=128000
+[/STREAM]
+[STREAM]
+codec_type=audio
+codec_name=dts
+bit_rate=N/A
+[/STREAM]
+[FORMAT]
+duration=45.0
+bit_rate=1500000
+[/FORMAT]
+";
+        let info = parse_probe_output(out).unwrap();
+        assert!(info.has_audio);
+        assert_eq!(info.video_kbps, None);
+    }
+
+    #[test]
+    fn parse_probe_no_audio_with_missing_direct_video_bitrate_uses_format_bitrate() {
+        let out = "\
+[STREAM]
+codec_type=video
+codec_name=vp9
+bit_rate=N/A
+[/STREAM]
+[FORMAT]
+duration=15.0
+bit_rate=1200000
+[/FORMAT]
+";
+        let info = parse_probe_output(out).unwrap();
+        assert!(!info.has_audio);
+        assert_eq!(info.video_kbps, Some(1200));
+    }
+
+    #[test]
+    fn parse_probe_direct_video_bitrate_authoritative_when_audio_incomplete() {
+        let out = "\
+[STREAM]
+codec_type=video
+codec_name=h264
+bit_rate=1500000
+[/STREAM]
+[STREAM]
+codec_type=audio
+codec_name=aac
+bit_rate=N/A
+[/STREAM]
+[STREAM]
+codec_type=audio
+codec_name=opus
+bit_rate=128000
+[/STREAM]
+[FORMAT]
+duration=20.0
+bit_rate=N/A
+[/FORMAT]
+";
+        let info = parse_probe_output(out).unwrap();
+        assert!(info.has_audio);
+        assert_eq!(info.video_kbps, Some(1500));
+    }
+
+    #[test]
+    fn parse_probe_ignores_subtitle_and_data_streams_and_picks_first_video() {
+        let out = "\
+[STREAM]
+codec_type=data
+codec_name=bin_data
+duration=999.0
+bit_rate=10000
+[/STREAM]
+[STREAM]
+codec_type=subtitle
+codec_name=mov_text
+duration=999.0
+bit_rate=5000
+[/STREAM]
+[STREAM]
+codec_type=video
+codec_name=h264
+duration=20.0
+bit_rate=800000
+[/STREAM]
+[STREAM]
+codec_type=video
+codec_name=mjpeg
+duration=20.0
+bit_rate=50000
+[/STREAM]
+[FORMAT]
+duration=20.0
+bit_rate=850000
+[/FORMAT]
+";
+        let info = parse_probe_output(out).unwrap();
+        assert_eq!(info.duration, 20.0);
+        assert!(!info.has_audio);
+        assert_eq!(info.video_codec.as_deref(), Some("h264"));
+        assert_eq!(info.video_kbps, Some(800));
+    }
+
+    #[test]
+    fn parse_probe_rejects_incomplete_or_invalid_input() {
+        assert!(parse_probe_output("").is_err());
+        assert!(parse_probe_output("garbage without sections\n").is_err());
+        assert!(parse_probe_output("[FORMAT]\nduration=NaN\n[/FORMAT]\n").is_err());
+        assert!(parse_probe_output("[FORMAT]\nduration=-5.0\n[/FORMAT]\n").is_err());
+        assert!(parse_probe_output("[FORMAT]\nduration=inf\n[/FORMAT]\n").is_err());
     }
 
     #[test]
@@ -887,12 +1360,22 @@ mod tests {
         let mut progress = ProgressState::new();
         let mut msgs = Vec::new();
 
-        let res = fit("video", budget, &out, &mut progress, &mut |m| msgs.push(m.to_string()), |_, _, _, _| {
-            fs::write(&out, b"partial-corrupt-data").unwrap();
-            bail!("simulated ffmpeg failure");
-        });
+        let res = fit(
+            "video",
+            budget,
+            &out,
+            &mut progress,
+            &mut |m| msgs.push(m.to_string()),
+            |_, _, _, _| {
+                fs::write(&out, b"partial-corrupt-data").unwrap();
+                bail!("simulated ffmpeg failure");
+            },
+        );
         assert!(res.is_err());
-        assert!(!out.exists(), "partial output file must be removed on failure");
+        assert!(
+            !out.exists(),
+            "partial output file must be removed on failure"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -922,7 +1405,10 @@ mod tests {
         );
         assert_eq!(attempts, MAX_ATTEMPTS);
         let err = res.err().unwrap().to_string();
-        assert!(err.contains("Could not compress video under 1.00 MB after 3 attempts"), "err: {err}");
+        assert!(
+            err.contains("Could not compress video under 1.00 MB after 3 attempts"),
+            "err: {err}"
+        );
         assert!(err.contains("smallest output was 1.14 MB"), "err: {err}");
         assert!(!out.exists(), "oversized output must be removed");
         assert_eq!(msgs.len(), 2, "expected 2 retry messages: {msgs:?}");

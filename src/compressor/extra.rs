@@ -3,7 +3,7 @@ use crc32fast::Hasher;
 use flate2::{write::DeflateEncoder, Compression};
 use std::{
     fs::{self, File},
-    io::{Read, Write},
+    io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
@@ -135,11 +135,36 @@ pub fn compress_zip(input: &Path, output: &Path, budget: Budget) -> Result<u64> 
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "file".to_string());
 
+    let total_size = write_streaming_zip(input, output, entry_name.as_bytes())?;
+    if total_size > budget.limit {
+        bail!(
+            "ZIP compression produced {:.2} MB, which exceeds the {:.2} MB limit",
+            total_size as f64 / (1024.0 * 1024.0),
+            budget.limit as f64 / (1024.0 * 1024.0)
+        );
+    }
+
+    guard.disarm();
+    Ok(total_size)
+}
+
+fn write_streaming_zip(input: &Path, output: &Path, name: &[u8]) -> Result<u64> {
+    let name_len = u16::try_from(name.len())
+        .map_err(|_| anyhow::anyhow!("Filename is too long for standard ZIP format"))?;
     let mut src = File::open(input).with_context(|| format!("Cannot open {}", input.display()))?;
+    let file = File::create(output)
+        .with_context(|| format!("Failed to create ZIP output {}", output.display()))?;
+    let mut writer = BufWriter::new(file);
+
+    // Local file header with placeholder CRC32 and sizes (backpatched after Deflate completes).
+    writer.write_all(&0x0403_4b50_u32.to_le_bytes())?;
+    write_zip_common_fields(&mut writer, 0, 0, 0, name_len)?;
+    writer.write_all(name)?;
+
+    let data_start = 30_u64 + u64::from(name_len);
     let mut hasher = Hasher::new();
     let mut uncompressed_size: u64 = 0;
-
-    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
+    let mut encoder = DeflateEncoder::new(writer, Compression::best());
     let mut buf = [0u8; 64 * 1024];
     loop {
         let n = src.read(&mut buf)?;
@@ -151,81 +176,80 @@ pub fn compress_zip(input: &Path, output: &Path, budget: Budget) -> Result<u64> 
         uncompressed_size += n as u64;
     }
     let crc = hasher.finalize();
-    let compressed = encoder.finish()?;
+    let mut writer = encoder.finish()?;
+    writer.flush()?;
 
-    if uncompressed_size > u32::MAX as u64 || compressed.len() > u32::MAX as usize {
-        bail!("File is too large for standard ZIP format (> 4 GiB)");
-    }
+    let cd_offset = writer.stream_position()?;
+    let compressed_size = cd_offset
+        .checked_sub(data_start)
+        .context("Invalid ZIP compressed stream position")?;
 
-    let archive = build_zip_bytes(entry_name.as_bytes(), crc, uncompressed_size as u32, &compressed);
-    if archive.len() as u64 > budget.limit {
-        bail!(
-            "ZIP compression produced {:.2} MB, which exceeds the {:.2} MB limit",
-            archive.len() as f64 / (1024.0 * 1024.0),
-            budget.limit as f64 / (1024.0 * 1024.0)
-        );
-    }
+    let uncompressed_len = u32::try_from(uncompressed_size)
+        .map_err(|_| anyhow::anyhow!("File is too large for standard ZIP format (> 4 GiB)"))?;
+    let comp_len = u32::try_from(compressed_size)
+        .map_err(|_| anyhow::anyhow!("File is too large for standard ZIP format (> 4 GiB)"))?;
+    let cd_offset_u32 = u32::try_from(cd_offset)
+        .map_err(|_| anyhow::anyhow!("File is too large for standard ZIP format (> 4 GiB)"))?;
 
-    fs::write(output, &archive).context("Failed to write ZIP output")?;
-    guard.disarm();
-    Ok(archive.len() as u64)
-}
+    // Backpatch CRC32, compressed size, and uncompressed size in the local file header.
+    writer.seek(SeekFrom::Start(14))?;
+    writer.write_all(&crc.to_le_bytes())?;
+    writer.write_all(&comp_len.to_le_bytes())?;
+    writer.write_all(&uncompressed_len.to_le_bytes())?;
 
-fn build_zip_bytes(name: &[u8], crc: u32, uncompressed_len: u32, compressed: &[u8]) -> Vec<u8> {
-    let comp_len = compressed.len() as u32;
-    let name_len = name.len() as u16;
-    let mut out = Vec::with_capacity(30 + name.len() + compressed.len() + 46 + name.len() + 22);
-
-    // Local file header
-    out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
-    out.extend_from_slice(&20_u16.to_le_bytes()); // version needed: 2.0
-    out.extend_from_slice(&0x0800_u16.to_le_bytes()); // UTF-8 filename flag
-    out.extend_from_slice(&8_u16.to_le_bytes()); // compression method: deflate
-    out.extend_from_slice(&0_u16.to_le_bytes()); // mod time
-    out.extend_from_slice(&0x5421_u16.to_le_bytes()); // mod date
-    out.extend_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(&comp_len.to_le_bytes());
-    out.extend_from_slice(&uncompressed_len.to_le_bytes());
-    out.extend_from_slice(&name_len.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes()); // extra len
-    out.extend_from_slice(name);
-    out.extend_from_slice(compressed);
-
-    let cd_offset = out.len() as u32;
+    writer.seek(SeekFrom::Start(cd_offset))?;
 
     // Central directory header
-    out.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
-    out.extend_from_slice(&20_u16.to_le_bytes()); // version made by
-    out.extend_from_slice(&20_u16.to_le_bytes()); // version needed
-    out.extend_from_slice(&0x0800_u16.to_le_bytes()); // UTF-8
-    out.extend_from_slice(&8_u16.to_le_bytes()); // deflate
-    out.extend_from_slice(&0_u16.to_le_bytes());
-    out.extend_from_slice(&0x5421_u16.to_le_bytes());
-    out.extend_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(&comp_len.to_le_bytes());
-    out.extend_from_slice(&uncompressed_len.to_le_bytes());
-    out.extend_from_slice(&name_len.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes()); // extra
-    out.extend_from_slice(&0_u16.to_le_bytes()); // comment
-    out.extend_from_slice(&0_u16.to_le_bytes()); // disk start
-    out.extend_from_slice(&0_u16.to_le_bytes()); // internal attrs
-    out.extend_from_slice(&0_u32.to_le_bytes()); // external attrs
-    out.extend_from_slice(&0_u32.to_le_bytes()); // local header offset
-    out.extend_from_slice(name);
+    writer.write_all(&0x0201_4b50_u32.to_le_bytes())?;
+    writer.write_all(&20_u16.to_le_bytes())?; // version made by
+    write_zip_common_fields(&mut writer, crc, comp_len, uncompressed_len, name_len)?;
+    writer.write_all(&0_u16.to_le_bytes())?; // comment len
+    writer.write_all(&0_u16.to_le_bytes())?; // disk start
+    writer.write_all(&0_u16.to_le_bytes())?; // internal attrs
+    writer.write_all(&0_u32.to_le_bytes())?; // external attrs
+    writer.write_all(&0_u32.to_le_bytes())?; // local header offset
+    writer.write_all(name)?;
 
-    let cd_size = (out.len() as u32) - cd_offset;
+    let eocd_offset = writer.stream_position()?;
+    let cd_size_u64 = eocd_offset
+        .checked_sub(cd_offset)
+        .context("Invalid ZIP central directory offset")?;
+    let cd_size = u32::try_from(cd_size_u64)
+        .map_err(|_| anyhow::anyhow!("File is too large for standard ZIP format (> 4 GiB)"))?;
 
     // End of central directory record
-    out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes());
-    out.extend_from_slice(&1_u16.to_le_bytes());
-    out.extend_from_slice(&1_u16.to_le_bytes());
-    out.extend_from_slice(&cd_size.to_le_bytes());
-    out.extend_from_slice(&cd_offset.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes());
+    writer.write_all(&0x0605_4b50_u32.to_le_bytes())?;
+    writer.write_all(&0_u16.to_le_bytes())?;
+    writer.write_all(&0_u16.to_le_bytes())?;
+    writer.write_all(&1_u16.to_le_bytes())?;
+    writer.write_all(&1_u16.to_le_bytes())?;
+    writer.write_all(&cd_size.to_le_bytes())?;
+    writer.write_all(&cd_offset_u32.to_le_bytes())?;
+    writer.write_all(&0_u16.to_le_bytes())?;
 
-    out
+    writer.flush()?;
+    let total_len = writer.stream_position()?;
+    Ok(total_len)
+}
+
+fn write_zip_common_fields<W: Write>(
+    writer: &mut W,
+    crc: u32,
+    comp_len: u32,
+    uncompressed_len: u32,
+    name_len: u16,
+) -> std::io::Result<()> {
+    writer.write_all(&20_u16.to_le_bytes())?; // version needed: 2.0
+    writer.write_all(&0x0800_u16.to_le_bytes())?; // UTF-8 filename flag
+    writer.write_all(&8_u16.to_le_bytes())?; // compression method: deflate
+    writer.write_all(&0_u16.to_le_bytes())?; // mod time
+    writer.write_all(&0x5421_u16.to_le_bytes())?; // mod date
+    writer.write_all(&crc.to_le_bytes())?;
+    writer.write_all(&comp_len.to_le_bytes())?;
+    writer.write_all(&uncompressed_len.to_le_bytes())?;
+    writer.write_all(&name_len.to_le_bytes())?;
+    writer.write_all(&0_u16.to_le_bytes())?; // extra len
+    Ok(())
 }
 
 /// Moves `path` to the Windows Recycle Bin using `SHFileOperationW`.
@@ -268,14 +292,16 @@ pub fn prompt_target_mb() -> Result<Option<f64>> {
         cmd.creation_flags(0x0800_0000);
     }
     cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script]);
-    let out = cmd.output().context("Failed to launch custom size dialog")?;
+    let out = cmd
+        .output()
+        .context("Failed to launch custom size dialog")?;
     let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if raw.is_empty() {
         return Ok(None);
     }
-    let val: f64 = raw
-        .parse()
-        .with_context(|| format!("Invalid size '{raw}'. Please enter a number of MB (> 0 and <= 4096)."))?;
+    let val: f64 = raw.parse().with_context(|| {
+        format!("Invalid size '{raw}'. Please enter a number of MB (> 0 and <= 4096).")
+    })?;
     if !val.is_finite() || val <= 0.0 || val > 4096.0 {
         bail!("Target size must be greater than 0 and at most 4096 MB");
     }
@@ -286,6 +312,77 @@ pub fn prompt_target_mb() -> Result<Option<f64>> {
 mod tests {
     use super::*;
     use flate2::read::DeflateDecoder;
+
+    fn read_u16_le(bytes: &[u8], offset: usize) -> u16 {
+        u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+    }
+
+    fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ])
+    }
+
+    fn assert_valid_single_entry_zip(bytes: &[u8], expected_name: &str, expected_payload: &[u8]) {
+        // Local file header
+        assert_eq!(read_u32_le(bytes, 0), 0x0403_4b50);
+        assert_eq!(read_u16_le(bytes, 6) & 0x0800, 0x0800);
+        assert_eq!(read_u16_le(bytes, 8), 8);
+        let lfh_crc = read_u32_le(bytes, 14);
+        let lfh_comp_len = read_u32_le(bytes, 18) as usize;
+        let lfh_uncomp_len = read_u32_le(bytes, 22) as usize;
+        let name_len = read_u16_le(bytes, 26) as usize;
+        let extra_len = read_u16_le(bytes, 28) as usize;
+
+        let mut expected_hasher = Hasher::new();
+        expected_hasher.update(expected_payload);
+        let expected_crc = expected_hasher.finalize();
+
+        assert_eq!(lfh_crc, expected_crc);
+        assert_eq!(lfh_uncomp_len, expected_payload.len());
+        assert_eq!(
+            std::str::from_utf8(&bytes[30..30 + name_len]).unwrap(),
+            expected_name
+        );
+
+        let data_start = 30 + name_len + extra_len;
+        let cd_offset = data_start + lfh_comp_len;
+        let mut decoder = DeflateDecoder::new(&bytes[data_start..cd_offset]);
+        let mut recovered = Vec::new();
+        decoder.read_to_end(&mut recovered).unwrap();
+        assert_eq!(recovered, expected_payload);
+
+        // Central directory header
+        assert_eq!(read_u32_le(bytes, cd_offset), 0x0201_4b50);
+        assert_eq!(read_u16_le(bytes, cd_offset + 8) & 0x0800, 0x0800);
+        assert_eq!(read_u16_le(bytes, cd_offset + 10), 8);
+        assert_eq!(read_u32_le(bytes, cd_offset + 16), lfh_crc);
+        assert_eq!(read_u32_le(bytes, cd_offset + 20) as usize, lfh_comp_len);
+        assert_eq!(read_u32_le(bytes, cd_offset + 24) as usize, lfh_uncomp_len);
+        assert_eq!(read_u16_le(bytes, cd_offset + 28) as usize, name_len);
+        assert_eq!(read_u32_le(bytes, cd_offset + 42), 0); // local header offset
+        assert_eq!(
+            std::str::from_utf8(&bytes[cd_offset + 46..cd_offset + 46 + name_len]).unwrap(),
+            expected_name
+        );
+
+        let expected_cd_size = 46 + name_len;
+        let eocd_offset = cd_offset + expected_cd_size;
+        assert_eq!(eocd_offset + 22, bytes.len());
+
+        // End of central directory record
+        assert_eq!(read_u32_le(bytes, eocd_offset), 0x0605_4b50);
+        assert_eq!(read_u16_le(bytes, eocd_offset + 8), 1);
+        assert_eq!(read_u16_le(bytes, eocd_offset + 10), 1);
+        assert_eq!(
+            read_u32_le(bytes, eocd_offset + 12) as usize,
+            expected_cd_size
+        );
+        assert_eq!(read_u32_le(bytes, eocd_offset + 16) as usize, cd_offset);
+    }
 
     #[test]
     fn zip_roundtrip_is_valid_deflate_archive() {
@@ -301,17 +398,42 @@ mod tests {
         assert!(size < payload.len() as u64);
 
         let bytes = fs::read(&output).unwrap();
-        assert_eq!(&bytes[0..4], &0x0403_4b50_u32.to_le_bytes());
+        assert_eq!(bytes.len() as u64, size);
+        assert_valid_single_entry_zip(&bytes, "sample_notes.txt", payload.as_bytes());
 
-        // Extract local header payload and inflate it back
-        let name_len = u16::from_le_bytes([bytes[26], bytes[27]]) as usize;
-        let extra_len = u16::from_le_bytes([bytes[28], bytes[29]]) as usize;
-        let comp_len = u32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]) as usize;
-        let data_start = 30 + name_len + extra_len;
-        let mut decoder = DeflateDecoder::new(&bytes[data_start..data_start + comp_len]);
-        let mut recovered = String::new();
-        decoder.read_to_string(&mut recovered).unwrap();
-        assert_eq!(recovered, payload);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_supports_unicode_filename_and_empty_input() {
+        let dir = std::env::temp_dir().join(format!("fts_zip_empty_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let input = dir.join("résumé_日本語.txt");
+        let output = dir.join("empty.zip");
+        fs::write(&input, b"").unwrap();
+
+        let size = compress_zip(&input, &output, Budget::from_mb(1.0)).unwrap();
+        let bytes = fs::read(&output).unwrap();
+        assert_eq!(bytes.len() as u64, size);
+        assert_valid_single_entry_zip(&bytes, "résumé_日本語.txt", b"");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_impossible_budget_cleans_up_partial_output() {
+        let dir = std::env::temp_dir().join(format!("fts_zip_fail_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let input = dir.join("payload.bin");
+        let output = dir.join("payload_tiny.zip");
+        fs::write(&input, vec![0x5A; 4096]).unwrap();
+
+        let err = compress_zip(&input, &output, Budget::from_mb(0.00001)).unwrap_err();
+        assert!(err.to_string().contains("exceeds"));
+        assert!(
+            !output.exists(),
+            "OutputGuard must delete oversized ZIP output"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
